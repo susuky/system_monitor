@@ -86,6 +86,7 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
             position = click_action_position(summary, "app.network_command(456)")
             self.assertIsNotNone(position)
             self.assertTrue(await pilot.click("#summary-network", offset=position))
+            await pilot.pause()
             self.assertIsInstance(app.screen, CommandScreen)
             self.assertEqual(app.screen.query_one("#command-text").content.plain, download)
             await pilot.press("escape")
@@ -112,6 +113,7 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(table.get_row_at(table.cursor_row)[0].plain, "123")
             self.assertIn(upload, preview.content.plain)
             await pilot.press("tab", "end")
+            await pilot.wait_for_scheduled_animations()
             preview_scroll = app.query_one("#network-command-scroll")
             self.assertIs(app.focused, preview_scroll)
             self.assertGreater(preview_scroll.max_scroll_y, 0)
@@ -119,6 +121,7 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
             await pilot.press("shift+tab")
             self.assertIs(app.focused, table)
             self.assertTrue(await pilot.click(table, offset=(2, table.header_height)))
+            await pilot.pause()
             self.assertIsInstance(app.screen, CommandScreen)
             command_text = app.screen.query_one("#command-text")
             self.assertEqual(command_text.content.plain, upload)
@@ -775,6 +778,64 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
             self.assertLess(table.max_scroll_x, longest_scroll)
             self.assertIn("SHORTER_END", "\n".join(line.text for line in table.render_lines(table.size.region)))
 
+    async def test_click_sort_in_overview_summaries_and_hardware(self):
+        app = DemoApp(language="en")
+        async with app.run_test(size=(200, 48)) as pilot:
+            snapshot = demo_snapshot()
+            gpu = snapshot["gpus"][0]
+            sample = gpu["processes"][0]
+            gpu["processes"] = [
+                {**sample, "pid": 100 + i, "gpu_utilization": (i + 5) % 10,
+                 "cpu": i * 2 if i < 9 else None}
+                for i in range(10)
+            ]
+            app.accept_snapshot(snapshot)
+            await pilot.pause()
+
+            async def click_header(identifier, key):
+                position = click_action_position(app.query_one(f"#{identifier}"),
+                                                 f"app.sort_column('{identifier}','{key}')")
+                self.assertIsNotNone(position, (identifier, key))
+                self.assertTrue(await pilot.click(f"#{identifier}", offset=position))
+
+            compact = app.query_one("#gpu-overview")
+            def gpu_pids():
+                lines = compact.content.plain.splitlines()
+                header = next(i for i, line in enumerate(lines) if line.startswith("PID "))
+                return [int(line.split()[0]) for line in lines[header + 1:] if line.strip()]
+
+            baseline = gpu_pids()
+            for expected, arrow in ((list(range(108, 100, -1)), "↓"), (list(range(100, 108)), "↑"), (baseline, "")):
+                await click_header("gpu-overview", "cpu")
+                self.assertEqual(gpu_pids(), expected)
+                self.assertEqual("↓" in compact.content.plain, arrow == "↓")
+                self.assertEqual("↑" in compact.content.plain, arrow == "↑")
+
+            await pilot.resize_terminal(120, 44)
+            await pilot.pause()
+            await click_header("gpu-overview", "gpu_utilization")
+            gpu_header = next(line for line in compact.content.plain.splitlines() if line.startswith("PID "))
+            self.assertIn("↓", gpu_header)
+            self.assertNotIn("Process", gpu_header)
+
+            disks = app.query_one("#filesystems")
+            for first_mount, arrow in (("/data", "↓"), ("/", "↑"), ("/", "")):
+                await click_header("filesystems", "free")
+                header, first, *_ = disks.content.plain.splitlines()
+                self.assertEqual(first.split()[0], first_mount)
+                self.assertEqual("↓" in header, arrow == "↓")
+                self.assertEqual("↑" in header, arrow == "↑")
+
+            await pilot.press("6")
+            hardware = app.query_one("#hardware-detail")
+            original = list(hardware.content.columns[0]._cells)
+            for expected in (sorted(original, key=str.casefold), sorted(original, key=str.casefold, reverse=True), original):
+                await click_header("hardware-detail", "item")
+                self.assertEqual(hardware.content.columns[0]._cells, expected)
+            await click_header("hardware-detail", "details")
+            details = [str(cell) for cell in hardware.content.columns[1]._cells]
+            self.assertEqual(details, sorted(details, key=str.casefold))
+
     async def test_command_dialog_snapshot_search_and_compact_gpu_click(self):
         app = DemoApp(language="en")
         async with app.run_test(size=(120, 34)) as pilot:
@@ -880,6 +941,54 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("Could not read system data", str(app.query_one("#top-line").content))
                 await pilot.press("q")
 
+    async def test_process_and_cpu_header_cycle_across_refresh_and_tabs(self):
+        snapshot = demo_snapshot()
+        template = snapshot["processes"][0]
+        snapshot["processes"] = [{**template, "pid": n, "cpu": 200 - n} for n in range(1, 106)]
+        # Outside the overview's default top 100.
+        snapshot["processes"][-1]["memory"] = 100 * 1024**3
+        app = DemoApp(language="en")
+        async with app.run_test(size=(160, 50)) as pilot:
+            app.accept_snapshot(snapshot)
+            await pilot.pause()
+
+            async def click_header(table, key):
+                offset = sum(c.get_render_width(table) for c in table.ordered_columns[:table.get_column_index(key)])
+                self.assertTrue(await pilot.click(table, offset=(offset + 1, 0)))
+
+            overview = app.query_one("#overview-processes", DataTable)
+            await click_header(overview, "memory")
+            self.assertEqual(int(str(overview.get_row_at(0)[0])), 105)
+            self.assertEqual(overview.row_count, 100)
+            await pilot.press("3")
+            table = app.query_one("#process-table", DataTable)
+            self.assertEqual(table.columns["memory"].label.plain, "Memory ↓")
+            await click_header(table, "memory")
+            self.assertEqual(int(str(table.get_row_at(104)[0])), 105)
+            await click_header(table, "memory")
+            self.assertEqual(table.columns["memory"].label.plain, "Memory")
+            self.assertEqual(int(str(table.get_row_at(0)[0])), 1)
+            await click_header(table, "pid")
+            await click_header(table, "cpu")
+            self.assertEqual(table.columns["pid"].label.plain, "PID")
+            self.assertEqual(table.columns["cpu"].label.plain, "CPU% ↓")
+            snapshot["processes"][-1]["cpu"] = 300
+            app.accept_snapshot(snapshot)
+            await pilot.press("1")
+            self.assertEqual(int(str(overview.get_row_at(0)[0])), 105)
+
+            await pilot.press("2", "space")
+            cores = app.query_one("#cpu-detail-table", DataTable)
+            original = [row.key for row in cores.ordered_rows]
+            for suffix in (" ↓", " ↑", ""):
+                await click_header(cores, "user")
+                self.assertEqual(cores.columns["user"].label.plain, "user%" + suffix)
+                values = [float(str(row)) for row in cores.get_column("user")]
+                if suffix:
+                    self.assertEqual(values, sorted(values, reverse=suffix == " ↓"))
+                else:
+                    self.assertEqual([row.key for row in cores.ordered_rows], original)
+
     async def test_live_dashboard_and_keyboard(self):
         app = SystemMonitorApp(interval=0.3)
         async with app.run_test(size=(160, 50)) as pilot:
@@ -906,11 +1015,11 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
             await pilot.pause()
             self.assertIn(str(os.getpid()), app.table_cache["process-table"])
             await pilot.press("escape", "m")
-            self.assertEqual(app.process_sort, "memory")
+            self.assertEqual(app.query_one("#process-table", DataTable).columns["memory"].label.plain, "記憶體 ↓")
             values = [p[3] for p in app.table_cache["process-table"].values()]
             self.assertGreater(len(values), 0)
             await pilot.press("c")
-            self.assertEqual(app.process_sort, "cpu")
+            self.assertEqual(app.query_one("#process-table", DataTable).columns["cpu"].label.plain, "CPU% ↓")
 
             await pilot.press("space")
             frozen = app.snapshot["timestamp"]

@@ -31,7 +31,7 @@ Screenshots use sample data.
 | --- | --- |
 | Overview | CPU, memory, GPU, and network summaries, top network processes, per-core load, process search, and disk capacity with live read and write trends |
 | CPU | CPU clock and per-core usage, user, sys, iowait, and idle time, plus core, socket, and NUMA topology |
-| Processes | Sort by CPU or memory; search by name, full command, PID, or user |
+| Processes | Sort by any column and search by name, full command, PID, or user |
 | GPU | Core and VRAM clocks, usage, VRAM, temperature, power, and fan speed for each NVIDIA GPU, plus per-process GPU%, CPU%, VRAM, and RAM |
 | Disk / Network | Disk read and write charts, per-device I/O and IOPS, filesystem capacity, and network traffic by process and interface |
 | Hardware | CPU model, CPU caches, OS version, RAM transfer rate, memory usage, cache, and swap |
@@ -130,6 +130,8 @@ vital --lang zh-TW
 The default language is Traditional Chinese. Press `l` to switch languages in the interface. The choice also applies to help and text reports and is saved in `~/.config/vital/config.json`, or `$XDG_CONFIG_HOME/vital/config.json`.
 
 ## Controls
+
+Click a column heading to sort. Click it again to reverse the order, and a third time to restore the table’s default order.
 
 | Key | Action |
 | --- | --- |

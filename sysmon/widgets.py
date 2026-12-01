@@ -4,11 +4,29 @@ from rich.cells import set_cell_size
 from rich.segment import Segment
 from rich.style import Style
 from rich.text import Text
+from textual._two_way_dict import TwoWayDict
 from textual.widgets import DataTable
 from textual.binding import Binding
 
 
 class PlainDataTable(DataTable):
+    def set_header_labels(self, labels):
+        for key, label in labels:
+            column = self.columns[key]
+            column.label = Text(label)
+            column.content_width = max(column.content_width, column.label.cell_len)
+        # Textual 6 caches the entire header line by update count.
+        self._update_count += 1
+        self._require_update_dimensions = True
+        self.check_idle()
+        self.refresh()
+
+    def order_by_row_keys(self, keys):
+        # Displayed values may repeat (for example a PID on two GPUs).
+        self._row_locations = TwoWayDict({self.rows[key].key: i for i, key in enumerate(keys)})
+        self._update_count += 1
+        self.refresh()
+
     def _render_cell(self, row_index, column_index, base_style, width, cursor=False, hover=False):
         header = row_index == -1
         label = column_index == -1

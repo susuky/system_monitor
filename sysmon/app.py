@@ -39,6 +39,14 @@ MUTED = "#a3b5c5"
 RED = "#ff9393"
 SPARK_BLOCKS = " ▁▂▃▄▅▆▇█"
 SYSTEM = platform.system()
+PROCESS_TABLES = {"overview-processes", "process-table"}
+CPU_TIMES = ("user", "system", "iowait", "irq", "softirq", "steal", "idle")
+CPU_COLUMNS = ("cpu_id", "core", "socket", "node", "busy", *CPU_TIMES)
+DESCENDING_COLUMNS = {
+    "cpu", "memory", "gpu", "gpu_utilization", "host_memory", "busy", "used", "free", "total", "percent",
+    "read_rate", "write_rate", "read_iops", "write_iops", "busy_percent", "receive", "send",
+    "recv_rate", "send_rate", "received", "sent",
+}
 
 
 def clean(value):
@@ -279,7 +287,7 @@ class SystemMonitorApp(App):
         self.paused = False
         self.hot_first = False
         self.busy_only = False
-        self.process_sort = "cpu"
+        self.table_sorts: dict[str, tuple[str, bool]] = {}
         self._search_on_process_page = False
         self.stop_sampling = threading.Event()
         self.cpu_history = deque(maxlen=90)
@@ -384,6 +392,59 @@ class SystemMonitorApp(App):
                 yield Static(id="hardware-detail")
         yield Footer()
 
+    def column_sort(self, identifier):
+        return self.table_sorts.get("process-table" if identifier == "overview-processes" else identifier)
+
+    def sort_heading(self, identifier, key, label):
+        order = self.column_sort(identifier)
+        if order and order[0] == key:
+            return label + (" ↓" if order[1] else " ↑")
+        return label
+
+    def sorted_rows(self, identifier, rows, value_for):
+        order = self.column_sort(identifier)
+        if order is None:
+            return rows
+        column, descending = order
+
+        def sort_value(row):
+            value = value_for(row, column)
+            if isinstance(value, str):
+                value = value.casefold() or None
+            # Missing measurements stay below real values in either direction.
+            return (value is not None if descending else value is None, value)
+
+        return sorted(rows, key=sort_value, reverse=descending)
+
+    @on(DataTable.HeaderSelected)
+    def header_selected(self, event):
+        self.action_sort_column(event.data_table.id, event.column_key.value)
+
+    def action_sort_column(self, identifier, key):
+        descending = key in DESCENDING_COLUMNS or (identifier == "cpu-detail-table" and key in CPU_TIMES)
+        order = self.column_sort(identifier)
+        if order == (key, descending):
+            order = (key, not descending)
+        elif order == (key, not descending):
+            order = None
+        else:
+            order = (key, descending)
+        self.set_table_sort(identifier, order)
+
+    def set_table_sort(self, identifier, order):
+        group = "process-table" if identifier == "overview-processes" else identifier
+        if order is None:
+            self.table_sorts.pop(group, None)
+        else:
+            self.table_sorts[group] = order
+        for table_id in PROCESS_TABLES if group == "process-table" else (identifier,):
+            if columns := self.table_signatures.get(table_id):
+                table = self.query_one(f"#{table_id}", PlainDataTable)
+                table.set_header_labels((key, self.sort_heading(table_id, key, label)) for key, label, _ in columns)
+        if identifier == "cpu-detail-table":
+            self.update_core_order_labels()
+        self.draw()
+
     def configure_table(self, identifier, columns):
         table = self.query_one(f"#{identifier}", DataTable)
         signature = tuple(columns)
@@ -395,8 +456,17 @@ class SystemMonitorApp(App):
         table.clear(columns=True)
         self.table_cache.pop(identifier, None)
         for key, label, width in columns:
-            table.add_column(label, key=key, width=width)
+            heading = self.sort_heading(identifier, key, label)
+            table.add_column(heading, key=key, width=max(width, Text(label).cell_len + 2) if width else None)
         self.table_signatures[identifier] = signature
+
+    def update_core_order_labels(self):
+        label = self.t("依使用率 ↓", "Usage ↓") if self.hot_first else self.t("依核心編號", "Core ID")
+        self.query_one("#core-sort", Button).label = label
+        order = self.column_sort("cpu-detail-table")
+        if order:
+            label = self.query_one("#cpu-detail-table", DataTable).columns[order[0]].label
+        self.query_one("#detail-core-sort", Button).label = label
 
     def apply_language(self):
         for i, (name, label) in enumerate(self.pages(), 1):
@@ -406,8 +476,6 @@ class SystemMonitorApp(App):
                                   ("summary-cpu", "CPU"), ("summary-memory", self.t("記憶體", "Memory")),
                                   ("summary-gpu", "GPU"), ("summary-network", self.t("網路", "Network"))):
             self.query_one(f"#{identifier}").border_title = title
-        for name in ("core-sort", "detail-core-sort"):
-            self.query_one(f"#{name}", Button).label = self.t("依使用率 ↓", "Usage ↓") if self.hot_first else self.t("依核心編號", "Core ID")
         for name in ("core-busy", "detail-core-busy"):
             self.query_one(f"#{name}", Checkbox).label = self.t("僅顯示 >1%", "Busy >1%")
         for name in ("search", "overview-search"):
@@ -423,14 +491,19 @@ class SystemMonitorApp(App):
                                   ("io-label", self.t("磁碟 I/O", "Disk I/O")),
                                   ("network-label", self.t("網路介面", "Network interfaces"))):
             self.query_one(f"#{identifier}", Static).update(label)
-        headings = {
-            "cpu-detail-table": ("CPU", "Core", "Socket", "NUMA", self.t("使用率%", "Busy%"), "user%", "sys%", "iowait%", "irq%", "DPC%" if SYSTEM == "Windows" else "soft%", "steal%", "idle%"),
-            "storage-filesystems": self.t(("掛載點", "裝置", "格式", "已用", "剩餘", "總計", "使用率%"), ("Mount", "Device", "Type", "Used", "Free", "Total", "Used%")),
-            "storage-io": self.t(("裝置", "讀取/s", "寫入/s", "讀 IOPS", "寫 IOPS", "忙碌%"), ("Device", "Read/s", "Write/s", "Read IOPS", "Write IOPS", "Busy%")),
-            "storage-network": self.t(("介面", "狀態", "接收/s", "傳送/s", "累計接收", "累計傳送", "位址"), ("Interface", "State", "Receive/s", "Send/s", "Received", "Sent", "Address")),
-        }
-        for identifier, labels in headings.items():
-            self.configure_table(identifier, [(str(i), label, None) for i, label in enumerate(labels)])
+        headings = (
+            ("cpu-detail-table", CPU_COLUMNS,
+             ("CPU", "Core", "Socket", "NUMA", self.t("使用率%", "Busy%"), "user%", "sys%", "iowait%", "irq%", "DPC%" if SYSTEM == "Windows" else "soft%", "steal%", "idle%")),
+            ("storage-filesystems", ("mountpoint", "device", "fstype", "used", "free", "total", "percent"),
+             self.t(("掛載點", "裝置", "格式", "已用", "剩餘", "總計", "使用率%"), ("Mount", "Device", "Type", "Used", "Free", "Total", "Used%"))),
+            ("storage-io", ("name", "read_rate", "write_rate", "read_iops", "write_iops", "busy_percent"),
+             self.t(("裝置", "讀取/s", "寫入/s", "讀 IOPS", "寫 IOPS", "忙碌%"), ("Device", "Read/s", "Write/s", "Read IOPS", "Write IOPS", "Busy%"))),
+            ("storage-network", ("name", "up", "recv_rate", "send_rate", "received", "sent", "addresses"),
+             self.t(("介面", "狀態", "接收/s", "傳送/s", "累計接收", "累計傳送", "位址"), ("Interface", "State", "Receive/s", "Send/s", "Received", "Sent", "Address"))),
+        )
+        for identifier, keys, labels in headings:
+            self.configure_table(identifier, [(key, label, None) for key, label in zip(keys, labels)])
+        self.update_core_order_labels()
         for key, action, label in (("q", "quit", self.t("離開", "Quit")), ("space", "pause", self.t("暫停/恢復", "Pause/Resume")),
                                    ("slash", "search", self.t("搜尋", "Search")), ("c", "sort_cpu", self.t("CPU 排序", "Sort CPU")),
                                    ("m", "sort_memory", self.t("記憶體排序", "Sort memory")), ("l", "language", self.t("English", "繁體中文"))):
@@ -589,11 +662,23 @@ class SystemMonitorApp(App):
             lines.append(line)
         self.update_text(identifier, Text("\n", no_wrap=True, overflow="ellipsis").join(lines))
 
+    def sort_link(self, identifier, key, label, width=None):
+        title = self.sort_heading(identifier, key, label)
+        style = Style(color=MUTED, meta={"@click": f"app.sort_column('{identifier}','{key}')"})
+        text = Text(title, style=style)
+        if width is not None and title != label and text.cell_len > width:
+            # Keep the direction visible even in the compact GPU columns.
+            text = Text(label, style=style)
+            text.truncate(width - 1, overflow="crop")
+            text.append(title[-1])
+        return text
+
     def draw_filesystems(self):
         width = self.query_one("#filesystems", Static).content_size.width
         if not width:
             return
-        capacity_width, percent_width, gap = 10, 6, 2
+        usage_heading = self.sort_link("filesystems", "percent", self.t("使用率", "Usage"))
+        capacity_width, percent_width, gap = 10, max(6, usage_heading.cell_len), 2
         capacity_columns = (("used", self.t("已用", "Used")), ("free", self.t("剩餘", "Free")),
                             ("total", self.t("總計", "Total")))
         available = width - percent_width - gap
@@ -605,14 +690,15 @@ class SystemMonitorApp(App):
             mount_width = min(16, mount_width)
         bar_width = available - mount_width - len(capacity_columns) * column_width - 1
 
-        heading = Text(self.t("掛載點", "Mount"), style=MUTED)
-        heading.truncate(mount_width, overflow="ellipsis", pad=True)
-        for _, label in capacity_columns:
-            cell = Text(label, style=MUTED)
+        mount_heading = self.sort_link("filesystems", "mountpoint", self.t("掛載點", "Mount"), mount_width)
+        mount_heading.truncate(mount_width, overflow="ellipsis", pad=True)
+        heading = Text.assemble(mount_heading)
+        for key, label in capacity_columns:
+            cell = self.sort_link("filesystems", key, label)
             cell.align("right", capacity_width)
             heading.append(" " * gap).append_text(cell)
-        lines = [aligned(heading, Text(self.t("使用率", "Usage"), style=MUTED), width)]
-        for disk in self.snapshot["disks"]:
+        lines = [aligned(heading, usage_heading, width)]
+        for disk in self.sorted_rows("filesystems", self.snapshot["disks"], dict.get):
             row = Text(clean(disk["mountpoint"]))
             error = Text(self.status(disk.get("error")), style=MUTED)
             if error:
@@ -771,14 +857,16 @@ class SystemMonitorApp(App):
             f"   {self.t('溫度', 'Temp')} {number(cpu['temperature'], '°C')}   {self.t('功率', 'Power')} {number(cpu['power_watts'], ' W')}",
             load, (power_status, MUTED)))
         topology = {item["cpu"]: item for item in self.snapshot["hardware"]["topology"]}
-        rows = []
+        cores = []
         for i in self.core_indices():
             cpu_id = cpu["core_ids"][i]
-            top = topology.get(cpu_id, {})
-            times = cpu["per_core_times"][i]
-            rows.append((str(cpu_id), [cpu_id, *[top[k] if top.get(k) is not None else "—" for k in ("core", "socket", "node")], number(cpu["per_core"][i]),
-                                 *[number(times[k]) for k in ("user", "system", "iowait", "irq", "softirq", "steal", "idle")]]))
-        self.sync_table("cpu-detail-table", rows)
+            cores.append({**topology.get(cpu_id, {}), **cpu["per_core_times"][i],
+                          "cpu_id": cpu_id, "busy": cpu["per_core"][i]})
+        self.sync_table("cpu-detail-table", [
+            (str(core["cpu_id"]), [core["cpu_id"], *(core[k] if core.get(k) is not None else "—" for k in ("core", "socket", "node")),
+                                   number(core["busy"]), *(number(core[k]) for k in CPU_TIMES)])
+            for core in self.sorted_rows("cpu-detail-table", cores, dict.get)
+        ])
 
     def gpu_view(self, compact=False):
         if not self.snapshot["gpus"]:
@@ -819,8 +907,10 @@ class SystemMonitorApp(App):
             if len(self.snapshot["gpus"]) > 1 or not gpu.get("processes_supported", True):
                 elements.append(Text(""))
                 continue
-            items = sorted(gpu["processes"], key=lambda p: (-(p.get("gpu_utilization") or 0), -(p["memory"] or 0), p["pid"]))[:8]
-            headers = ["PID", self.t("程序", "Process"), "GPU%", "CPU%", self.t("顯存", "VRAM")]
+            items = sorted(gpu["processes"], key=lambda p: (-(p.get("gpu_utilization") or 0), -(p["memory"] or 0), p["pid"]))
+            items = self.sorted_rows("gpu-overview", items, dict.get)[:8]
+            columns = [("pid", "PID"), ("name", self.t("程序", "Process")), ("gpu_utilization", "GPU%"),
+                       ("cpu", "CPU%"), ("memory", self.t("顯存", "VRAM"))]
             rows = []
             for p in items:
                 link = Style(underline=True, meta={"@click": f"app.gpu_command({gpu['index']},{p['pid']})"})
@@ -829,10 +919,11 @@ class SystemMonitorApp(App):
             widths = (7, max(4, width - 37), 5, 7, 10)
             if width < 41:
                 # Keep PID and usage visible when the side panel is narrow.
-                headers.pop(1)
+                columns.pop(1)
                 for row in rows:
                     row.pop(1)
                 widths = (7, 4, 6, max(7, width - 23))
+            headers = [self.sort_link("gpu-overview", key, label, w) for (key, label), w in zip(columns, widths)]
             processes = text_table(headers, rows, widths) if items else Text(self.t("未取得 GPU 程序", "No GPU processes reported"), style=MUTED)
             elements.extend([Text("─" * width, style="#344657"), processes])
             elements.append(Text(""))
@@ -850,17 +941,21 @@ class SystemMonitorApp(App):
                   self.t("顯存", "GPU memory"), "CPU%", self.t("主記憶體", "Host memory"), self.t("指令", "Command")]
         keys = ("pid", "user", "device", "type", "gpu", "memory", "cpu", "host_memory", "command")
         self.configure_table("gpu-processes", list(zip(keys, labels, [*widths, None])))
-        processes = [(gpu["index"], p) for gpu in self.snapshot["gpus"] for p in gpu["processes"]]
-        processes.sort(key=lambda row: (-(row[1].get("gpu_utilization") or 0), -(row[1]["memory"] or 0), row[0], row[1]["pid"]))
         kinds = self.t({"C": "運算", "G": "圖形", "C+G": "運算/圖形"}, {"C": "Compute", "G": "Graphics", "C+G": "C+G"})
+        processes = [
+            {**p, "device": gpu["index"], "gpu": p.get("gpu_utilization"), "type": kinds.get(p["type"], p["type"]),
+             "user": clean(p.get("user") or "") or None, "command": clean(p.get("command") or p["name"]) or None}
+            for gpu in self.snapshot["gpus"] for p in gpu["processes"]
+        ]
+        processes.sort(key=lambda p: (-(p["gpu"] or 0), -(p["memory"] or 0), p["device"], p["pid"]))
         rows = []
-        for device, p in processes:
+        for p in self.sorted_rows("gpu-processes", processes, dict.get):
             memory = size(p["memory"])
             if p.get("memory_percent") is not None:
                 memory += f" {p['memory_percent']:.0f}%"
-            rows.append((f"{device}:{p['pid']}", [str(p["pid"]), Text(clean(p.get("user") or "—")), str(device),
-                         kinds.get(p["type"], p["type"]), number(p.get("gpu_utilization"), digits=0), memory,
-                         number(p.get("cpu")), size(p.get("host_memory")), Text(clean(p.get("command") or p["name"]))]))
+            rows.append((f"{p['device']}:{p['pid']}", [str(p["pid"]), Text(p["user"] or "—"), str(p["device"]),
+                         p["type"], number(p["gpu"], digits=0), memory, number(p.get("cpu")),
+                         size(p.get("host_memory")), Text(p["command"] or "—")]))
         self.sync_table("gpu-processes", rows)
         self.update_gpu_command()
 
@@ -868,20 +963,27 @@ class SystemMonitorApp(App):
         search_id = "#overview-search" if identifier == "overview-processes" else "#search"
         search = self.query_one(search_id, Input).value.casefold().strip()
         widths = [8, 10, 8, 10, 10]
-        labels = ["PID", self.t("使用者", "User"), "CPU%" + (" ↓" if self.process_sort == "cpu" else ""),
-                  self.t("記憶體", "Memory") + (" ↓" if self.process_sort == "memory" else ""), self.t("狀態", "State"), self.t("程序", "Command")]
+        labels = ["PID", self.t("使用者", "User"), "CPU%", self.t("記憶體", "Memory"), self.t("狀態", "State"), self.t("程序", "Command")]
         self.configure_table(identifier, list(zip(("pid", "user", "cpu", "memory", "status", "command"), labels, [*widths, None])))
         processes = [p for p in self.snapshot["processes"] if not search or search in f"{p['pid']} {p['user']} {p['name']} {p['command']}".casefold()]
-        processes.sort(key=lambda p: (-(p[self.process_sort] if p[self.process_sort] is not None else -1), p["pid"]))
+        processes.sort(key=lambda p: (-(p["cpu"] if p["cpu"] is not None else -1), p["pid"]))
         states = {"running": "執行中", "sleeping": "睡眠", "disk-sleep": "I/O 等待", "stopped": "已停止", "zombie": "殭屍", "idle": "閒置"}
+
+        def process_value(process, key):
+            if key == "command":
+                return short_command(process["command"], process["name"])
+            if key == "status" and self.language != "en":
+                return states.get(process["status"], process["status"])
+            return process[key]
+
+        processes = self.sorted_rows(identifier, processes, process_value)
         rows = []
         for index, p in enumerate(processes[:limit]):
             # The overview follows rank; reuse its slots when a different PID
             # enters the top 100. The full process page keeps PID selection.
             key = str(index) if identifier == "overview-processes" else str(p["pid"])
             rows.append((key, [str(p["pid"]), p["user"], number(p["cpu"]), size(p["memory"]),
-                                         states.get(p["status"], p["status"]) if self.language != "en" else p["status"],
-                                         short_command(p["command"], p["name"])]))
+                               process_value(p, "status"), process_value(p, "command")]))
         self.sync_table(identifier, rows)
         if identifier == "overview-processes":
             self.update_text("overview-process-count", f"{min(len(processes), 100)} / {len(processes)}", layout=True)
@@ -890,7 +992,7 @@ class SystemMonitorApp(App):
             self.update_command()
 
     def sync_table(self, identifier, rows):
-        table = self.query_one(f"#{identifier}", DataTable)
+        table = self.query_one(f"#{identifier}", PlainDataTable)
         previous = self.table_cache.get(identifier, {})
         current = dict(rows)
         removed = previous.keys() - current.keys()
@@ -917,14 +1019,8 @@ class SystemMonitorApp(App):
                 else:
                     column = table.columns["command"]
                     column.content_width = column.label.cell_len
-            # A process may appear on multiple GPUs, so PID alone is not a row identity.
             if list(previous) != list(current):
-                if identifier == "gpu-processes":
-                    order = {(str(values[2]), str(values[0])): i for i, (_, values) in enumerate(rows)}
-                    table.sort("device", "pid", key=lambda values: order[tuple(map(str, values))])
-                else:
-                    order = {str(values[0]): i for i, (_, values) in enumerate(rows)}
-                    table.sort(columns[0], key=lambda value: order[str(value)])
+                table.order_by_row_keys(current)
             if selected in current:
                 # Textual 6's move_cursor(scroll=False) still scrolls from its
                 # reactive watcher. Keep the viewport steady during live sorting.
@@ -956,37 +1052,68 @@ class SystemMonitorApp(App):
                 ("command", self.t("指令", "Command"), None),
             ])
         commands = {row["pid"]: row["command"] for row in data["processes"]} if processes else {}
-        self.sync_table("storage-network-processes", [
-            (str(row["pid"]), [str(row["pid"]), Text(clean(row["name"]) or "—", overflow="ellipsis", no_wrap=True),
-                               Text(size(row["recv_rate"]), justify="right"),
-                               Text(size(row["send_rate"]), justify="right"),
-                               clean(row.get("command") or commands.get(row["pid"]) or row["name"]) or "—"])
+        traffic = [
+            {"pid": row["pid"], "name": clean(row["name"]) or None, "receive": row["recv_rate"], "send": row["send_rate"],
+             "command": clean(row.get("command") or commands.get(row["pid"]) or row["name"]) or None}
             for row in processes
+        ]
+        self.sync_table("storage-network-processes", [
+            (str(row["pid"]), [str(row["pid"]), Text(row["name"] or "—", overflow="ellipsis", no_wrap=True),
+                               Text(size(row["receive"]), justify="right"), Text(size(row["send"]), justify="right"),
+                               row["command"] or "—"])
+            for row in self.sorted_rows("storage-network-processes", traffic, dict.get)
         ])
         self.update_network_command()
-        self.sync_table("storage-filesystems", [(str(i), [clean(d["mountpoint"]), clean(d["device"]), d["fstype"], size(d["used"]), size(d["free"]), size(d["total"]), self.status(d.get("error")) or number(d["percent"])]) for i, d in enumerate(data["disks"])])
-        self.sync_table("storage-io", [(d["name"], [d["name"], size(d["read_rate"]), size(d["write_rate"]), number(d["read_iops"]), number(d["write_iops"]), number(d["busy_percent"])]) for d in data["disk_io"]])
-        self.sync_table("storage-network", [(n["name"], [n["name"], self.t("連線", "Up") if n["up"] else self.t("未連線", "Down"), size(n["recv_rate"]), size(n["send_rate"]), size(n["received"]), size(n["sent"]), ", ".join(n["addresses"])]) for n in data["network"]])
+        self.sync_table("storage-filesystems", [
+            (str((d["mountpoint"], d["device"])), [clean(d["mountpoint"]), clean(d["device"]), d["fstype"],
+              size(d["used"]), size(d["free"]), size(d["total"]), self.status(d.get("error")) or number(d["percent"])])
+            for d in self.sorted_rows("storage-filesystems", data["disks"], dict.get)
+        ])
+        self.sync_table("storage-io", [
+            (d["name"], [d["name"], size(d["read_rate"]), size(d["write_rate"]), number(d["read_iops"]),
+                         number(d["write_iops"]), number(d["busy_percent"])])
+            for d in self.sorted_rows("storage-io", data["disk_io"], dict.get)
+        ])
+        interfaces = [{**n, "addresses": ", ".join(n["addresses"]) or None} for n in data["network"]]
+        self.sync_table("storage-network", [
+            (n["name"], [n["name"], self.t("連線", "Up") if n["up"] else self.t("未連線", "Down"),
+                         size(n["recv_rate"]), size(n["send_rate"]), size(n["received"]), size(n["sent"]), n["addresses"] or ""])
+            for n in self.sorted_rows("storage-network", interfaces, dict.get)
+        ])
 
     def draw_hardware(self):
         data = self.snapshot
-        table = Table(self.t("項目", "Item"), self.t("資訊", "Details"),
-                      expand=True, box=None, padding=(0, 1), header_style=MUTED)
+        rows = []
         for key, label in (("os", self.t("作業系統", "Operating system")), ("kernel", "Kernel"), ("architecture", self.t("架構", "Architecture")), ("cpu_model", "CPU"),
                            ("sockets", self.t("Socket 數", "Sockets")), ("cores_per_socket", self.t("每 Socket 核心", "Cores per socket")), ("threads_per_core", self.t("每核心執行緒", "Threads per core")),
                            ("virtualization", self.t("虛擬化", "Virtualization")), ("cache_l1d", "L1d Cache"), ("cache_l1i", "L1i Cache"),
                            ("cache_l2", "L2 Cache"), ("cache_l3", "L3 Cache"), ("driver_version", self.t("NVIDIA 驅動", "NVIDIA driver"))):
-            table.add_row(label, Text(clean(data["hardware"].get(key) or "—")))
-        table.add_row(self.t("實體記憶體", "Total memory"), size(data["memory"]["total"]))
-        table.add_row(self.t("記憶體速率", "RAM speed"), memory_speed(data["memory"].get("speeds_mts", ())))
-        table.add_row(self.t("已用記憶體", "Used memory"), f"{size(data['memory']['used'])} ({data['memory']['percent']:.1f}%)")
-        table.add_row(self.t("空閒記憶體", "Free memory"), size(data["memory"]["free"]))
-        table.add_row(self.t("可用記憶體", "Available memory"), size(data["memory"]["available"]))
-        table.add_row(self.t("記憶體 Cache", "Memory cache"), size(data["memory"]["cached"]))
+            rows.append((label, clean(data["hardware"].get(key) or "—")))
+        memory = data["memory"]
         swap = data["memory"]["swap"]
-        table.add_row(self.t("Swap 已用 / 總計", "Swap used / total"), f"{size(swap['used'])} / {size(swap['total'])} ({number(swap['percent'], '%')})")
-        table.add_row("Buffers", size(data["memory"]["buffers"]))
-        table.add_row("Shared", size(data["memory"]["shared"]))
+        rows.extend([
+            (self.t("實體記憶體", "Total memory"), size(memory["total"])),
+            (self.t("記憶體速率", "RAM speed"), memory_speed(memory.get("speeds_mts", ()))),
+            (self.t("已用記憶體", "Used memory"), f"{size(memory['used'])} ({memory['percent']:.1f}%)"),
+            (self.t("空閒記憶體", "Free memory"), size(memory["free"])),
+            (self.t("可用記憶體", "Available memory"), size(memory["available"])),
+            (self.t("記憶體 Cache", "Memory cache"), size(memory["cached"])),
+            (self.t("Swap 已用 / 總計", "Swap used / total"), f"{size(swap['used'])} / {size(swap['total'])} ({number(swap['percent'], '%')})"),
+            ("Buffers", size(memory["buffers"])), ("Shared", size(memory["shared"])),
+        ])
+
+        def value_for(row, key):
+            item, details = row
+            if key == "item":
+                return item
+            return None if details == "—" else details
+
+        table = Table(expand=True, box=None, padding=(0, 1), header_style=MUTED)
+        for key, label in (("item", self.t("項目", "Item")), ("details", self.t("資訊", "Details"))):
+            heading = self.sort_link("hardware-detail", key, label)
+            table.add_column(heading.plain, header_style=heading.style)
+        for item, details in self.sorted_rows("hardware-detail", rows, value_for):
+            table.add_row(item, Text(details))
         self.update_block("hardware-detail", table)
 
     @on(Tabs.TabActivated, "#navigation")
@@ -1052,21 +1179,17 @@ class SystemMonitorApp(App):
 
     @on(Button.Pressed, "#sort-cpu")
     def action_sort_cpu(self):
-        self.process_sort = "cpu"
-        self.draw()
+        self.set_table_sort("process-table", ("cpu", True))
 
     @on(Button.Pressed, "#sort-memory")
     def action_sort_memory(self):
-        self.process_sort = "memory"
-        self.draw()
+        self.set_table_sort("process-table", ("memory", True))
 
     @on(Button.Pressed, "#core-sort")
     @on(Button.Pressed, "#detail-core-sort")
     def action_core_order(self):
         self.hot_first = not self.hot_first
-        for name in ("core-sort", "detail-core-sort"):
-            self.query_one(f"#{name}", Button).label = self.t("依使用率 ↓", "Usage ↓") if self.hot_first else self.t("依核心編號", "Core ID")
-        self.draw()
+        self.set_table_sort("cpu-detail-table", None)
 
     @on(Checkbox.Changed)
     def busy_changed(self, event):
