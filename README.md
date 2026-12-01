@@ -147,7 +147,7 @@ Click a column heading to sort. Click it again to reverse the order, and a third
 | `Home` / `End` | Jump to the beginning / end of the table's columns |
 | `Enter` | Open the selected process's full command |
 | `Ctrl+C` | Copy selected text in the full-command window; quit elsewhere |
-| `q` | Quit from the main screen |
+| `q` or right-click | Quit from the main screen |
 
 Use the `>1%` checkbox in Overview or CPU to show only busy cores. Overview lists the top 100 processes. The Processes tab lists all matching processes, and the GPU tab lists compute and graphics processes.
 

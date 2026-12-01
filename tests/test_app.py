@@ -31,6 +31,14 @@ def click_action_position(widget, action):
     return None
 
 
+async def right_click(pilot, widget, offset):
+    # Let the app hit-test the input and generate the Click, as it does for terminal input.
+    x, y = widget.region.offset + offset
+    for event in (events.MouseDown, events.MouseUp):
+        pilot.app.post_message(event(None, x, y, 0, 0, button=3, shift=False, meta=False, ctrl=False))
+    await pilot.pause()
+
+
 class ResourceRenderingTests(unittest.TestCase):
     def test_fixed_percent_scale_width_without_time_labels(self):
         for width in (20, 26, 36, 64, 120):
@@ -613,6 +621,17 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                     await pilot.press("ctrl+c")
                     self.assertFalse(app.is_running)
 
+    async def test_right_click_quits_main_screen_from_process_row_or_status_line(self):
+        for selector, offset in (("#process-table", (2, 1)), ("#top-line", (2, 0))):
+            with self.subTest(target=selector):
+                app = DemoApp(language="en")
+                async with app.run_test(size=(100, 30)) as pilot:
+                    app.accept_snapshot(demo_snapshot())
+                    await pilot.press("3")
+                    await right_click(pilot, app.query_one(selector), offset)
+                    self.assertTrue(app.stop_sampling.is_set())
+                    self.assertFalse(app.is_running)
+
     async def test_command_right_click_only_leaves_outside_text(self):
         app = DemoApp(language="zh-TW")
         async with app.run_test(size=(100, 30)) as pilot:
@@ -630,10 +649,7 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                     screen = app.screen
                     self.assertIsInstance(screen, CommandScreen)
                     command_text = screen.query_one("#command-text")
-                    await pilot._post_mouse_events(
-                        [events.MouseDown, events.MouseUp, events.Click],
-                        widget=command_text, offset=(8, 0), button=3,
-                    )
+                    await right_click(pilot, command_text, (8, 0))
                     self.assertIs(app.screen, screen)
 
                     if target in ("wrapped-line-end", "command-end"):
@@ -648,11 +664,9 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                         widget, offset = screen.query_one("#command-dialog"), (0, 1)
                     else:
                         widget, offset = screen, (0, 0)
-                    await pilot._post_mouse_events(
-                        [events.MouseDown, events.MouseUp, events.Click],
-                        widget=widget, offset=offset, button=3,
-                    )
+                    await right_click(pilot, widget, offset)
                     self.assertNotIsInstance(app.screen, CommandScreen)
+                    self.assertTrue(app.is_running)
                     self.assertIs(app.focused, table)
                     self.assertEqual(table.cursor_coordinate, cursor)
                     self.assertEqual(table.scroll_x, scroll_x)

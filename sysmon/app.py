@@ -17,12 +17,12 @@ from rich.table import Table
 from rich.text import Text
 from rich.style import Style
 from textual.renderables.digits import Digits
-from textual import on, work
+from textual import events, on, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.coordinate import Coordinate
 from textual.containers import Grid, Horizontal, Vertical, VerticalScroll
-from textual.screen import ModalScreen
+from textual.screen import ModalScreen, Screen
 from textual.widgets import Button, Checkbox, ContentSwitcher, DataTable, Footer, Input, Static, Tab, Tabs
 from textual.worker import Worker, WorkerState
 
@@ -147,6 +147,16 @@ def short_command(command, name):
         return clean(name)
     parts[0] = Path(parts[0]).name
     return clean(" ".join(parts))
+
+
+class DashboardScreen(Screen):
+    def _forward_event(self, event):
+        # Footer keys act on mouse-down and table rows consume clicks.
+        if isinstance(event, (events.MouseDown, events.MouseUp, events.Click)) and event.button == 3:
+            if isinstance(event, events.Click):
+                self.app.action_quit()
+            return
+        super()._forward_event(event)
 
 
 class ResizingPanel(VerticalScroll):
@@ -326,6 +336,9 @@ class SystemMonitorApp(App):
         return (("overview", self.t("概覽", "Overview")), ("cpu", "CPU"),
                 ("processes", self.t("程序", "Processes")), ("gpu", "GPU"),
                 ("storage", self.t("磁碟 / 網路", "Disk / Network")), ("hardware", self.t("硬體", "Hardware")))
+
+    def get_default_screen(self):
+        return DashboardScreen(id="_default")
 
     def compose(self) -> ComposeResult:
         yield Static(self.t("讀取系統資料…", "Reading system data…"), id="top-line")
