@@ -176,6 +176,170 @@ class WebTests(unittest.TestCase):
         self.assertEqual(len(rows), 2)
         self.assertIn("cpu_max", rows[0])
 
+    def test_recovered_vram_event_keeps_exact_process_and_time_across_metrics(self):
+        base = self.snapshot["timestamp"] - 7200
+        gib = 1024**3
+        host = "review-gpu-lab"
+        self.session.configure({"history_interval": 60, "alert_duration": 0})
+
+        def incident(stamp, used, pid, name, ram=40):
+            result = sample(stamp)
+            result["cpu"]["percent"] = 20
+            result["memory"] = {"percent": ram, "used": ram * gib, "total": 100 * gib}
+            result["processes"] = [
+                {"pid": pid, "name": name, "cpu": 701.0, "memory": 8 * gib,
+                 "command": f"python train.py --run {name}", "create_time": base - 100},
+                {"pid": 4120, "name": "ffmpeg", "cpu": 15.0, "memory": 2 * gib,
+                 "command": "ffmpeg -i synthetic.mp4", "create_time": base - 200},
+                {"pid": 4300, "name": "gpu-preview", "cpu": 1.0, "memory": gib,
+                 "command": "preview", "create_time": base - 300},
+            ]
+            result["gpus"] = [
+                {"index": 0, "uuid": "review-gpu-0", "name": "GPU 0", "utilization": 80,
+                 "memory_used": used * gib, "memory_total": 32 * gib, "temperature": 65,
+                 "processes": [{"pid": pid, "name": name, "type": "C",
+                                "memory": int(25.2 * gib), "create_time": base - 100}]},
+                {"index": 1, "uuid": "review-gpu-1", "name": "GPU 1", "utilization": 10,
+                 "memory_used": gib, "memory_total": 32 * gib, "temperature": 40,
+                 "processes": [{"pid": 4300, "name": "gpu-preview", "type": "G", "memory": gib}]},
+            ]
+            return result
+
+        for snapshot in (
+            incident(base, 12, 4101, "initial-trainer"),
+            incident(base + 1, 30.5, 4101, "initial-trainer"),
+            incident(base + 2, 31.5, 4102, "python-trainer"),
+            incident(base + 3, 12, 4140, "ram-peak", ram=96),
+            incident(base + 4, 12, 4140, "ram-peak"),
+        ):
+            self.controller._ingest(snapshot, host_id=host)
+
+        code, _, data = self.request(f"/api/events?host={host}")
+        self.assertEqual(code, 200)
+        event = next(row for row in data["events"] if row["rule"] == "gpu_memory")
+        self.assertEqual(event["status"], "resolved")
+        self.assertEqual(event["context"]["timestamp"], base + 2)
+        self.assertEqual(event["peak_value"], 98.4375)
+        self.assertEqual(event["value"], 37.5)
+        self.assertEqual(event["threshold"], 95)
+        self.assertEqual(event["context"]["processes"][0]["pid"], 4102)
+
+        code, _, data = self.request(f"/api/history?host={host}&seconds=3600&points=1&until={base + 5}")
+        self.assertEqual(code, 200)
+        self.assertEqual(len(data["rows"]), 1)
+        row = data["rows"][0]
+        self.assertEqual(row["gpu_memory_max_at"], base + 2)
+        self.assertEqual(row["memory_max_at"], base + 3)
+        at = event["context"]["timestamp"]
+        _, _, data = self.request(f"/api/snapshot?host={host}&at={at}")
+        replay = data["snapshot"]
+        self.assertEqual(replay["timestamp"], at)
+        self.assertEqual(replay["memory"]["percent"], 40)
+        self.assertEqual(replay["gpus"][0]["memory_used"], 31.5 * gib)
+        self.assertEqual(sum(gpu["memory_used"] for gpu in replay["gpus"]), 32.5 * gib)
+        self.assertEqual(sum(gpu["memory_total"] for gpu in replay["gpus"]), 64 * gib)
+
+        _, _, filtered = self.request(f"/api/processes?host={host}&at={at}&q=ffmpeg")
+        self.assertEqual([row["pid"] for row in filtered["rows"]], [4120])
+        for sort in ("gpu_memory", "memory", "cpu"):
+            with self.subTest(sort=sort):
+                code, _, data = self.request(f"/api/processes?host={host}&at={at}&sort={sort}")
+                self.assertEqual(code, 200)
+                self.assertEqual(data["timestamp"], at)
+                self.assertTrue(data["historical"])
+                culprit = data["rows"][0]
+                self.assertEqual(culprit["pid"], 4102)
+                self.assertEqual(culprit["name"], "python-trainer")
+                self.assertEqual(culprit["gpu_memory"], int(25.2 * gib))
+                self.assertEqual(culprit["create_time"], base - 100)
+                self.assertNotIn(4140, [row["pid"] for row in data["rows"]])
+
+        # A floor lookup exposes its actual time so event replay can reject a missing exact sample.
+        _, _, data = self.request(f"/api/snapshot?host={host}&at={at + .5}")
+        self.assertEqual(data["snapshot"]["timestamp"], at)
+        _, _, data = self.request(f"/api/processes?host={host}&at={at + .5}")
+        self.assertEqual(data["timestamp"], at)
+        code, _, data = self.request(f"/api/snapshot?host={host}&at={base - 1}")
+        self.assertEqual(code, 404)
+        self.assertIsNone(data["snapshot"])
+
+    def test_offline_live_state_clears_cached_data_but_replay_and_reconnect_work(self):
+        host = "review-offline-lab"
+        at = self.snapshot["timestamp"] - 120
+        recorded = sample(at)
+        recorded["hostname"] = "Offline Lab"
+        recorded["memory"]["percent"] = 40
+        with patch("sysmon.alerts.time.time", return_value=at):
+            self.controller._ingest(recorded, host_id=host)
+        remote = {"id": host, "name": "Offline Lab", "status": "offline",
+                  "error": "Synthetic disconnect", "last_seen": at, "snapshot": recorded}
+        with patch.object(self.controller.fleet, "states", return_value=[remote]):
+            for cached in (recorded, None):
+                with self.subTest(cached=cached is not None):
+                    remote["snapshot"] = cached
+                    code, _, data = self.request(f"/api/state?host={host}")
+                    self.assertEqual(code, 200)
+                    self.assertIsNone(data["snapshot"])
+                    status = next(row for row in data["hosts"] if row["id"] == host)
+                    self.assertEqual(status["status"], "offline")
+                    self.assertEqual(status["last_seen"], at)
+                    self.assertEqual(status["error"], "Synthetic disconnect")
+                    for metric in ("cpu", "memory", "gpu"):
+                        self.assertIsNone(status[metric])
+                    code, _, data = self.request(f"/api/processes?host={host}")
+                    self.assertEqual(code, 200)
+                    self.assertEqual(data["rows"], [])
+                    self.assertEqual(data["total"], 0)
+                    self.assertIsNone(data["timestamp"])
+                    code, _, data = self.request(f"/api/snapshot?host={host}")
+                    self.assertEqual(code, 404)
+                    self.assertIsNone(data["snapshot"])
+
+            with patch("sysmon.alerts.time.time", return_value=at + 10):
+                event = self.session.host_status(host, False, "Synthetic disconnect")[0]
+            self.assertEqual(event["rule"], "host_offline")
+            code, _, data = self.request(f"/api/snapshot?host={host}&at={event['started_at']}")
+            self.assertEqual(code, 200)
+            self.assertEqual(data["snapshot"]["timestamp"], at)
+            code, _, data = self.request(f"/api/processes?host={host}&at={event['started_at']}")
+            self.assertEqual(code, 200)
+            self.assertEqual(data["timestamp"], at)
+            self.assertEqual([row["pid"] for row in data["rows"]], [10, 11])
+            code, _, data = self.request(f"/api/history?host={host}&seconds=3600&until={at + 11}")
+            self.assertEqual(code, 200)
+            self.assertEqual(data["rows"][-1]["timestamp"], at)
+
+            recovered = sample(at + 20)
+            recovered["hostname"] = "Offline Lab"
+            recovered["cpu"]["percent"] = 12
+            recovered["memory"]["percent"] = 40
+            with patch("sysmon.alerts.time.time", return_value=at + 20):
+                self.controller._ingest(recovered, host_id=host)
+            remote.update(status="online", error="", last_seen=at + 20, snapshot=recovered)
+            _, _, data = self.request(f"/api/state?host={host}")
+            self.assertEqual(data["snapshot"]["timestamp"], at + 20)
+            self.assertEqual(data["snapshot"]["cpu"]["percent"], 12)
+            _, _, data = self.request(f"/api/processes?host={host}")
+            self.assertEqual(data["timestamp"], at + 20)
+            self.assertEqual(data["total"], 2)
+            _, _, data = self.request(f"/api/events?host={host}")
+            recovered_event = next(row for row in data["events"] if row["id"] == event["id"])
+            self.assertEqual(recovered_event["status"], "resolved")
+
+    def test_local_collection_error_hides_cached_live_readings_and_preserves_history(self):
+        self.controller._local_error = "Synthetic local collection error"
+        _, _, data = self.request("/api/state")
+        self.assertIsNone(data["snapshot"])
+        self.assertEqual(data["hosts"][0]["status"], "offline")
+        self.assertIsNone(data["hosts"][0]["cpu"])
+        _, _, data = self.request("/api/processes")
+        self.assertEqual(data["rows"], [])
+        self.assertIsNone(data["timestamp"])
+        at = self.snapshot["timestamp"]
+        _, _, data = self.request(f"/api/snapshot?at={at}")
+        self.assertEqual(data["snapshot"]["timestamp"], at)
+        self.assertEqual(data["snapshot"]["cpu"]["percent"], 70)
+
     def test_event_acknowledgement_is_persistent(self):
         _, _, data = self.request("/api/events")
         event = next(row for row in data["events"] if row["rule"] == "memory")

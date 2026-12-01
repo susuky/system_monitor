@@ -6,7 +6,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from sysmon.history import HistoryStore, MonitoringSession
+from sysmon.history import HistoryStore, MonitoringSession, snapshot_metrics
 from sysmon.settings import DEFAULT_SETTINGS
 
 
@@ -142,6 +142,45 @@ class HistoryTests(unittest.TestCase):
         self.assertTrue(store.acknowledge(events[0]["id"]))
         self.assertTrue(store.events()[0]["acknowledged"])
         self.assertFalse(store.acknowledge(98765))
+
+    def test_gpu_history_keeps_device_peak_separate_from_aggregate_capacity(self):
+        gib = 1024**3
+        snapshot = sample()
+        snapshot["gpus"] = [
+            {"index": 0, "memory_used": 31.5 * gib, "memory_total": 32 * gib, "utilization": 80},
+            {"index": 1, "memory_used": gib, "memory_total": 32 * gib, "utilization": 10},
+        ]
+        store = self.store()
+        store.record(snapshot)
+        point = store.series()[0]
+        self.assertEqual(point["gpu_memory"], 98.4375)
+        self.assertEqual(point["gpu_memory_max"], 98.4375)
+        self.assertEqual(point["gpu_memory_max_at"], snapshot["timestamp"])
+        replay = store.snapshot_at(snapshot["timestamp"])
+        used = sum(gpu["memory_used"] for gpu in replay["gpus"])
+        total = sum(gpu["memory_total"] for gpu in replay["gpus"])
+        self.assertEqual(used, 32.5 * gib)
+        self.assertEqual(total, 64 * gib)
+        self.assertEqual(100 * used / total, 50.78125)
+
+        for readings, expected in (
+            ([(None, 32, False)], None),
+            ([(0, 32, False)], 0),
+            ([(0, None, False)], None),
+            ([(31.5, 32, False), (1, 32, False)], 98.4375),
+            ([(12, 16, False), (8, 32, False)], 75),
+            ([(None, 32, False), (8, 32, False)], 25),
+            ([(31.5, 32, True)], None),
+            ([(31.5, 32, True), (8, 32, False)], 25),
+        ):
+            with self.subTest(readings=readings):
+                snapshot["gpus"] = [
+                    {"index": index, "memory_used": used * gib if used is not None else None,
+                     "memory_total": total * gib if total is not None else None,
+                     "memory_shared": shared}
+                    for index, (used, total, shared) in enumerate(readings)
+                ]
+                self.assertEqual(snapshot_metrics(snapshot)["gpu_memory"], expected)
 
     def test_unknown_sensor_values_remain_missing(self):
         store = self.store()

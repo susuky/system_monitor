@@ -122,19 +122,22 @@ class MonitorController:
         host_id = self._resolve_host(host_id)
         if at is not None:
             return self.session.store.snapshot_at(at, host_id=host_id)
-        return next((host["snapshot"] for host in self._states() if host["id"] == host_id), None)
+        return next((host["snapshot"] for host in self._states()
+                     if host["id"] == host_id and host["status"] == "online"), None)
 
     def state(self, host_id: str = "local") -> dict:
         host_id = self._resolve_host(host_id)
         hosts = self._states()
         selected = next((host for host in hosts if host["id"] == host_id), None)
-        snapshot = selected["snapshot"] if selected else None
+        # A disconnected collector can retain its last sample in memory.
+        # Publish it through history, not as a current reading.
+        snapshot = selected["snapshot"] if selected and selected["status"] == "online" else None
         if snapshot is not None:
             snapshot = {key: value for key, value in snapshot.items() if key != "processes"}
             snapshot["process_count"] = len(selected["snapshot"].get("processes", []))
         host_rows = []
         for host in hosts:
-            sample = host["snapshot"] or {}
+            sample = (host["snapshot"] or {}) if host["status"] == "online" else {}
             gpu_values = [gpu.get("utilization") for gpu in sample.get("gpus", []) if gpu.get("utilization") is not None]
             host_rows.append({key: value for key, value in host.items() if key != "snapshot"} | {
                 "cpu": sample.get("cpu", {}).get("percent"), "memory": sample.get("memory", {}).get("percent"),
