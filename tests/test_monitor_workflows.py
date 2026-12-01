@@ -35,19 +35,24 @@ class MonitorWorkflowTests(unittest.IsolatedAsyncioTestCase):
     def app(self, **kwargs):
         return DemoApp(settings=self.settings, language="en", **kwargs)
 
+    async def click(self, pilot, selector):
+        # New modal screens need a completed layout before mouse coordinates exist.
+        await pilot.pause()
+        await pilot.click(selector)
+
     async def test_tools_settings_apply_and_persist_without_changing_core_filter(self):
         app = self.app()
         async with app.run_test(size=(120, 40)) as pilot:
             app.accept_snapshot(demo_snapshot())
-            await pilot.click("#tools-menu")
+            await self.click(pilot, "#tools-menu")
             self.assertIsInstance(app.screen, ToolsScreen)
-            await pilot.click("#tool-settings")
+            await self.click(pilot, "#tool-settings")
             await pilot.pause()
             self.assertIsInstance(app.screen, SettingsScreen)
             app.screen.query_one("#setting-interval", Input).value = "2"
             app.screen.query_one("#setting-history-enabled", Checkbox).value = False
             app.screen.query_one("#setting-alert-duration", Input).value = "15"
-            await pilot.click("#settings-save")
+            await self.click(pilot, "#settings-save")
             await pilot.pause()
             self.assertNotIsInstance(app.screen, SettingsScreen)
             self.assertEqual(app.interval, 2)
@@ -64,7 +69,7 @@ class MonitorWorkflowTests(unittest.IsolatedAsyncioTestCase):
             app.accept_snapshot(demo_snapshot())
             await pilot.press("s")
             app.screen.query_one("#setting-interval", Input).value = "0"
-            await pilot.click("#settings-save")
+            await self.click(pilot, "#settings-save")
             self.assertIsInstance(app.screen, SettingsScreen)
             self.assertIn("interval", str(app.screen.query_one("#settings-error", Static).content))
             self.assertEqual(app.interval, 1)
@@ -98,7 +103,7 @@ class MonitorWorkflowTests(unittest.IsolatedAsyncioTestCase):
                 key = str(event_id)
                 table.move_cursor(row=list(table.rows).index(next(row for row in table.rows if row.value == key)))
                 await pilot.pause()
-                await pilot.click("#alert-ack")
+                await self.click(pilot, "#alert-ack")
                 self.assertTrue(next(row for row in session.store.events() if row["id"] == event_id)["acknowledged"])
                 await pilot.press("escape", "a")
                 self.assertIn("Read", " ".join(str(x) for x in app.screen.query_one("#alert-table", DataTable).get_row(key)))
@@ -175,7 +180,7 @@ class MonitorWorkflowTests(unittest.IsolatedAsyncioTestCase):
             app.accept_snapshot(demo_snapshot())
             await pilot.press("s")
             self.assertEqual(app.screen.query_one("#threshold-cpu", Input).value, "")
-            await pilot.click("#settings-save")
+            await self.click(pilot, "#settings-save")
             self.assertNotIsInstance(app.screen, SettingsScreen)
             self.assertIsNone(load_settings()["thresholds"]["cpu"])
 
@@ -191,7 +196,7 @@ class MonitorWorkflowTests(unittest.IsolatedAsyncioTestCase):
                            "language": "zh-TW"})
             screen.query_one("#setting-interval", Input).value = "2"
             screen.query_one("#threshold-cpu", Input).value = "93"
-            await pilot.click("#settings-save")
+            await self.click(pilot, "#settings-save")
             saved = load_settings()
             self.assertFalse(saved["history_enabled"])
             self.assertIsNone(saved["thresholds"]["gpu_memory"])
@@ -204,7 +209,7 @@ class MonitorWorkflowTests(unittest.IsolatedAsyncioTestCase):
         app = self.app()
         async with app.run_test(size=(40, 24)) as pilot:
             app.accept_snapshot(demo_snapshot())
-            await pilot.click("#tools-menu")
+            await self.click(pilot, "#tools-menu")
             self.assertIsInstance(app.screen, ToolsScreen)
             await pilot.press("escape", "s")
             self.assertIsInstance(app.screen, SettingsScreen)
@@ -262,23 +267,23 @@ class MonitorWorkflowTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsInstance(app.screen, ProcessScreen)
             self.assertEqual(app.screen.process["pid"], child.pid)
             self.assertIsNotNone(app.screen.details)
-            await pilot.click("#process-op-suspend")
+            await self.click(pilot, "#process-op-suspend")
             await pilot.pause()
             self.assertIsInstance(app.screen, ConfirmProcessScreen)
             await pilot.press("escape")
             self.assertNotEqual(process.status(), psutil.STATUS_STOPPED)
-            await pilot.click("#process-op-suspend")
+            await self.click(pilot, "#process-op-suspend")
             await pilot.pause()
-            await pilot.click("#process-confirm")
+            await self.click(pilot, "#process-confirm")
             await app.workers.wait_for_complete()
             self.assertEqual(process.status(), psutil.STATUS_STOPPED)
-            await pilot.click("#process-op-resume")
+            await self.click(pilot, "#process-op-resume")
             await pilot.pause()
-            await pilot.click("#process-confirm")
+            await self.click(pilot, "#process-confirm")
             await app.workers.wait_for_complete()
             self.assertNotEqual(process.status(), psutil.STATUS_STOPPED)
-            await pilot.click("#process-op-terminate")
+            await self.click(pilot, "#process-op-terminate")
             await pilot.pause()
-            await pilot.click("#process-confirm")
+            await self.click(pilot, "#process-confirm")
             self.assertNotIsInstance(app.screen, ProcessScreen)
         child.wait(timeout=5)
