@@ -4,20 +4,44 @@
 
 **English** | [繁體中文](README.zh-TW.md)
 
-A Linux and Windows system monitor with a terminal interface and a responsive web dashboard. Track CPU, NVIDIA GPU, memory, processes, disks, and network traffic; investigate historical peaks, resource alerts, and multiple SSH hosts. Vital refreshes every second by default and supports English and Traditional Chinese.
+**System and GPU monitoring for developers, AI workloads, and workstations.**
+
+Vital tracks Windows and Linux machines in a terminal and a responsive web dashboard. See what is using your resources now, find what caused a spike hours ago, and investigate the process behind it. History and events are stored locally; monitoring uses your existing SSH connections.
+
+**v0.3.0** · Linux / Windows / WSL2 / Jetson Orin · English / Traditional Chinese
+
+[Install](#getting-started) · [History & alerts](#history-and-alerts) · [Multiple hosts & mobile](#web-dashboard-multiple-hosts-and-phones) · [CLI & JSON](#sampling-and-export) · [License](LICENSE)
+
+## What you can do
+
+| Situation | Workflow |
+| --- | --- |
+| A training run slowed down or ran out of memory overnight | Open **History** (`h`), choose RAM or VRAM, and inspect the processes recorded at the peak. In the browser, scrub the timeline and open a process to see its command. |
+| GPU memory is occupied but utilization is low | Open **Events** (`a`) to find sustained idle GPU allocations and resource pressure. Inspect the associated process, then use the local terminal's `d` dialog to suspend, resume, or terminate it when appropriate. |
+| Several workstations are running experiments | Press `w`, add hosts via SSH, and switch between them in the browser. Each host has its own history and events, available for review even after it disconnects. |
+
+### Start here
+
+After [installing Vital](#getting-started), run `vital` (or double-click the built `vital.exe` on Windows). Press `F2` for tools, `w` for the browser dashboard, `h` for history, and `a` for events. The display updates every second by default; history records every five seconds and retains seven days.
+
+The browser dashboard keeps collecting after the terminal closes. For a dedicated recorder without an interface, run `vital --record`. Use `vital --json` for scripts, or `vital --agent --interval 2` for an ongoing NDJSON stream.
+
+Vital is publicly viewable for evaluation. See [LICENSE](LICENSE) for usage and commercial licensing terms.
 
 ## Interface
 
 ![Vital overview showing clock speeds and disk throughput](docs/images/overview-en.png)
 
-Screenshots use sample data.
+Terminal screenshots use sample data.
+
+<details>
+<summary>More terminal views</summary>
 
 ![Vital GPU core and VRAM clocks with process usage](docs/images/gpu-en.png)
 
 ![Disk read and write charts with per-device I/O](docs/images/storage-en.png)
 
-<details>
-<summary>Traditional Chinese interface</summary>
+**Traditional Chinese interface**
 
 ![Vital overview in Traditional Chinese](docs/images/overview-zh-TW.png)
 
@@ -50,16 +74,6 @@ Run `sudo .venv/bin/vital` on Linux or WSL2 to measure TCP and UDP. A standard l
 - A terminal with Unicode support. The Traditional Chinese interface also needs a Chinese font.
 - Discrete NVIDIA GPUs are read through the driver's NVML library. Jetson Orin (JetPack 5) uses GPU load, core clock, and temperature readings exposed by the system.
 
-On WSL2, install and run Vital inside your Linux distribution. CPU, memory, and process values describe the WSL environment. NVIDIA GPU data comes from NVML provided by the Windows driver. The GPU process list may be incomplete, and per-process GPU usage is shown as `—` to avoid mixing Windows and Linux PIDs. Per-process VRAM is also shown as `—` when the driver does not provide it, or `null` in JSON. See [NVIDIA's WSL support limitations](https://docs.nvidia.com/cuda/wsl-user-guide/index.html#features-not-yet-supported).
-
-Jetson Orin's CPU and GPU share system RAM, so Vital displays `Shared system RAM`. The current sysfs source does not provide per-process GPU data, dedicated VRAM usage, or separate GPU power readings. Missing values are `null` in JSON.
-
-On Windows, Vital reads CPU topology and cache sizes, disk active time, and Intel CPU package power where Windows exposes a RAPL Energy Meter. The CPU tab shows DPC time, stored as `softirq` in JSON. Linux load average and iowait are `null` in Windows snapshots.
-
-Windows CPU utilization support covers a single processor group, typically up to 64 logical processors. [psutil processor group issue](https://github.com/giampaolo/psutil/issues/2972)
-
-Windows NVIDIA GPU readings use the driver's NVML library. Vital preserves valid per-process VRAM readings returned by NVML. When NVML does not provide per-process VRAM under WDDM, Vital shows `—`, or `null` in JSON. Per-process GPU usage depends on the driver. [NVML process memory](https://docs.nvidia.com/deploy/nvml-api/latest/api/structnvmlProcessInfo__t.html)
-
 ### Install on Linux or WSL2
 
 ```bash
@@ -75,9 +89,11 @@ From the project directory, `./vital.sh` also runs Vital without activating the 
 
 ### Install on Windows
 
-From the project directory in PowerShell, run these commands with Python 3.10 or later.
+In PowerShell, with Python 3.10 or later:
 
 ```powershell
+git clone https://github.com/susuky/system_monitor.git
+cd system_monitor
 python -m venv .venv-windows
 .\.venv-windows\Scripts\python.exe -m pip install -e .
 .\.venv-windows\Scripts\vital.exe
@@ -102,11 +118,11 @@ When PowerShell allows local scripts, `.\vital.ps1` also launches Vital and forw
 
 Keep Linux and Windows changes in this checkout. Run the deployment script on native Windows; it retrieves the current source through the existing SSH connection, runs the native Windows tests, builds the standalone executable, updates the desktop copy, and launches it.
 
-For an existing `ll1` SSH alias, use PowerShell:
+For example, if `build-host` is an existing SSH alias and `/home/user/system_monitor` is the source checkout, use PowerShell:
 
 ```powershell
-scp ll1:/home/nvidia/ping/system_monitor/scripts/deploy_windows.py .\deploy_windows.py
-python .\deploy_windows.py --host ll1 --source /home/nvidia/ping/system_monitor --destination "$env:LOCALAPPDATA\VitalBuild"
+scp build-host:/home/user/system_monitor/scripts/deploy_windows.py .\deploy_windows.py
+python .\deploy_windows.py --host build-host --source /home/user/system_monitor --destination "$env:LOCALAPPDATA\VitalBuild"
 ```
 
 Use `--ssh "C:\Program Files\Git\usr\bin\ssh.exe"` for Git for Windows SSH, or `--ssh-config "C:\path\to\config"` for a specific SSH configuration. `--prepare-only` synchronizes source and installs build dependencies. `--no-launch` installs the desktop executable without opening it.
@@ -233,7 +249,7 @@ Press `w` to start or open the background dashboard. Its collector continues aft
 vital --web
 ```
 
-Open [http://127.0.0.1:8765](http://127.0.0.1:8765). Desktop and phone layouts provide host switching, resource charts, process search, history replay, events, settings, and CSV export. `--port` changes the port.
+Open [http://127.0.0.1:8765](http://127.0.0.1:8765). Desktop and phone layouts provide host switching, resource charts, process search, history replay, events, settings, and CSV export. The default listener is loopback (`127.0.0.1`), port `8765`; a saved `web_port` setting changes the default. To use a different available port for a manual web launch, run `vital --web --port 8766` and open that port in the browser. The web interface supports monitoring and investigation; local process control is available in the terminal's `d` dialog.
 
 ### Add an SSH Host
 
@@ -245,13 +261,13 @@ Install Vital on the remote host and use an SSH connection that already works wi
 | SSH target | `user@gpu-server`, or an existing SSH alias |
 | Agent command | `vital --agent --interval 2` |
 
-An absolute executable path works when the remote SSH shell has a different `PATH`. For example, a Windows dashboard with the existing `ll1` alias can use target `ll1` and command:
+An absolute executable path works when the remote SSH shell has a different `PATH`. For example, a Linux host with Vital installed in the user's local bin directory can use:
 
 ```text
-/home/nvidia/.local/bin/vital --agent --interval 2
+/home/user/.local/bin/vital --agent --interval 2
 ```
 
-The agent continuously emits one JSON snapshot per line. The dashboard records each host separately, shows connection failures, and reconnects when the host returns. Edit or remove hosts in **Settings → SSH hosts**.
+The agent continuously emits one JSON snapshot per line. The dashboard records each host separately, shows connection failures, and reconnects when the host returns. While a host is offline, select a recorded time in its history to review past GPU readings and recorded processes. The local dashboard and local collector remain available. Edit or remove hosts in **Settings → SSH hosts**.
 
 ### Open the Dashboard from a Phone or Another Computer
 
@@ -261,7 +277,15 @@ Run `vital --web` on the monitoring host and forward its loopback port through y
 ssh -N -L 8765:127.0.0.1:8765 user@monitor-host
 ```
 
-Then open [http://127.0.0.1:8765](http://127.0.0.1:8765) on the connecting device. In a phone SSH client, configure a local forward from port `8765` to `127.0.0.1:8765` on the host and keep the connection active while using the browser.
+Then open [http://127.0.0.1:8765](http://127.0.0.1:8765) on the connecting device. In a phone SSH client, configure a local forward from port `8765` to `127.0.0.1:8765` on the host and keep the connection active while using the browser. If you changed the web port, use the actual port in the SSH forwarding destination.
+
+### Troubleshooting
+
+| Symptom | Action |
+| --- | --- |
+| Web dashboard does not open | Check `web.log` next to the history database. If the configured port is occupied, choose an unused port with `--web --port PORT`. |
+| SSH host appears offline | Test `ssh -o BatchMode=yes user@gpu-server vital --version`. Check the displayed SSH error and the remote agent path. Existing recorded history remains accessible. |
+| Windows GPU process VRAM shows `—` | The NVIDIA driver has not supplied the per-process reading. Inspect the GPU's total VRAM and the process command; unavailable readings remain `null` in JSON. |
 
 ## Sampling and Export
 
@@ -302,6 +326,18 @@ vital --json --demo-gpus 4 -i 1 -n 3
 - On Linux, CPU temperature comes from hardware sensors. CPU power comes from changes in RAPL package energy counters.
 - Per-process GPU% comes from recent NVML SM utilization samples. It is shown as `—` when no recent sample is available or the hardware does not support it. VRAM percentage is the process's share of the GPU's total VRAM; process RAM is RSS.
 - Unavailable sensors and permission-restricted readings appear as `—`, or `null` in JSON. The CPU tab shows the status of power readings.
+
+### Platform-specific readings
+
+On WSL2, install and run Vital inside your Linux distribution. CPU, memory, and process values describe the WSL environment. NVIDIA GPU data comes from NVML provided by the Windows driver. The GPU process list may be incomplete, and per-process GPU usage is shown as `—` to avoid mixing Windows and Linux PIDs. Per-process VRAM is also shown as `—` when the driver does not provide it, or `null` in JSON. See [NVIDIA's WSL support limitations](https://docs.nvidia.com/cuda/wsl-user-guide/index.html#features-not-yet-supported).
+
+Jetson Orin's CPU and GPU share system RAM, so Vital displays `Shared system RAM`. The current sysfs source does not provide per-process GPU data, dedicated VRAM usage, or separate GPU power readings. Missing values are `null` in JSON.
+
+On Windows, Vital reads CPU topology and cache sizes, disk active time, and Intel CPU package power where Windows exposes a RAPL Energy Meter. The CPU tab shows DPC time, stored as `softirq` in JSON. Linux load average and iowait are `null` in Windows snapshots.
+
+Windows CPU utilization support covers a single processor group, typically up to 64 logical processors. [psutil processor group issue](https://github.com/giampaolo/psutil/issues/2972)
+
+Windows NVIDIA GPU readings use the driver's NVML library. Vital preserves valid per-process VRAM readings returned by NVML. When NVML does not provide per-process VRAM under WDDM, Vital shows `—`, or `null` in JSON. Per-process GPU usage depends on the driver. [NVML process memory](https://docs.nvidia.com/deploy/nvml-api/latest/api/structnvmlProcessInfo__t.html)
 
 ## Profiling on Linux and WSL2
 
