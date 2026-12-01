@@ -81,19 +81,22 @@ def main() -> int:
     desktop = known_folder(0x10) / "vital.exe"
     stop = """import os,psutil,sys
 target=os.path.normcase(os.path.abspath(sys.argv[1]))
-processes=[]
+processes={}
 for p in psutil.process_iter(['exe','cmdline']):
     try:
         if p.info['exe'] and os.path.normcase(os.path.abspath(p.info['exe']))==target:
-            processes.append(p)
+            processes[p.pid]=p
+            for child in p.children(recursive=True):
+                if child.name().casefold()=='ssh.exe':
+                    processes[child.pid]=child
     except psutil.Error:
         pass
-for p in reversed(processes):
+for p in reversed(list(processes.values())):
     try:
         p.terminate()
     except psutil.NoSuchProcess:
         pass
-psutil.wait_procs(processes,timeout=5)
+psutil.wait_procs(list(processes.values()),timeout=5)
 """
     run([python, "-c", stop, desktop])
     shutil.copy2(executable, desktop)

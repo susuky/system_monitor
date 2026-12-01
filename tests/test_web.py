@@ -1,6 +1,7 @@
 """Exercise the browser API against a real HTTP listener and SQLite store."""
 from copy import deepcopy
 import csv
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 import os
@@ -68,6 +69,55 @@ class WebTests(unittest.TestCase):
             body = response.read()
             return response.status, response.headers, json.loads(body) if "application/json" in response.headers.get("Content-Type", "") else body
 
+    def test_occupied_http_port_is_rejected_and_existing_service_stays_available(self):
+        class ExistingHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = b"existing-service"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format, *args):
+                pass
+
+        for existing_host in ("127.0.0.1", "0.0.0.0"):
+            with self.subTest(existing_host=existing_host):
+                existing = ThreadingHTTPServer((existing_host, 0), ExistingHandler)
+                thread = threading.Thread(target=existing.serve_forever, daemon=True)
+                thread.start()
+                candidate, bind_error = None, None
+                try:
+                    try:
+                        candidate = make_server(self.controller, port=existing.server_port)
+                    except OSError as error:
+                        bind_error = error
+                    finally:
+                        if candidate is not None:
+                            candidate.server_close()
+                    with urlopen(f"http://127.0.0.1:{existing.server_port}/", timeout=3) as response:
+                        self.assertEqual(response.status, 200)
+                        self.assertEqual(response.read(), b"existing-service")
+                    self.assertIsNotNone(bind_error, "Vital must reject an address already serving HTTP")
+                finally:
+                    existing.shutdown()
+                    existing.server_close()
+                    thread.join(timeout=2)
+
+    def test_running_vital_listener_cannot_be_shared_by_another_http_server(self):
+        candidate, bind_error = None, None
+        try:
+            candidate = ThreadingHTTPServer(("127.0.0.1", self.server.server_port), BaseHTTPRequestHandler)
+        except OSError as error:
+            bind_error = error
+        finally:
+            if candidate is not None:
+                candidate.server_close()
+        code, _, data = self.request("/api/state")
+        self.assertEqual(code, 200)
+        self.assertEqual(data["hosts"][0]["name"], "workstation")
+        self.assertIsNotNone(bind_error, "A live Vital listener must retain its endpoint exclusively")
+
     def test_real_state_process_filter_sort_and_detail_fields(self):
         code, _, data = self.request("/api/state")
         self.assertEqual(code, 200)
@@ -82,6 +132,30 @@ class WebTests(unittest.TestCase):
         self.assertEqual(data["rows"][0]["command"], "python train.py --label <test>")
         _, _, data = self.request("/api/processes?q=missing")
         self.assertEqual(data["total"], 0)
+
+    def test_gpu_memory_api_preserves_unknown_zero_and_mixed_totals(self):
+        for readings, expected in (([None], None), ([0], 0), ([128], 128),
+                                   ([128, None], None), ([None, 128], None),
+                                   ([0, 0], 0), ([128, 256], 384)):
+            with self.subTest(readings=readings):
+                self.snapshot["gpus"] = [
+                    {"index": index, "processes": [{"pid": 10, "memory": memory}]}
+                    for index, memory in enumerate(readings)
+                ]
+                self.controller._ingest(self.snapshot)
+                code, _, data = self.request("/api/processes?gpu=1&sort=gpu_memory")
+                self.assertEqual(code, 200)
+                self.assertEqual(data["total"], 1)
+                self.assertEqual(data["rows"][0]["pid"], 10)
+                self.assertEqual(data["rows"][0]["gpu_memory"], expected)
+                self.assertEqual(data["rows"][0]["gpu"], list(range(len(readings))))
+        self.snapshot["gpus"] = [{"index": 0, "processes": [
+            {"pid": 10, "memory": None}, {"pid": 11, "memory": 0}]}]
+        self.controller._ingest(self.snapshot)
+        _, _, data = self.request("/api/processes?gpu=1&sort=gpu_memory")
+        self.assertEqual([row["pid"] for row in data["rows"]], [11, 10])
+        self.assertEqual(data["rows"][0]["gpu_memory"], 0)
+        self.assertIsNone(data["rows"][1]["gpu_memory"])
 
     def test_persisted_history_peak_inspection_and_csv(self):
         stamp = self.snapshot["timestamp"]

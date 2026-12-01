@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import csv
+import errno
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import StringIO
 import json
@@ -9,6 +10,7 @@ import math
 from pathlib import Path
 import socket
 import sqlite3
+import sys
 import threading
 import time
 from typing import Any
@@ -149,7 +151,11 @@ class MonitorController:
         for gpu in snapshot.get("gpus", []):
             for process in gpu.get("processes", []):
                 entry = gpu_processes.setdefault(process.get("pid"), {"gpu_memory": 0, "gpu": []})
-                entry["gpu_memory"] += process.get("memory") or 0
+                memory = process.get("memory")
+                if memory is None or entry["gpu_memory"] is None:
+                    entry["gpu_memory"] = None
+                else:
+                    entry["gpu_memory"] += memory
                 entry["gpu"].append(gpu.get("index"))
         rows = [dict(process, **gpu_processes.get(process.get("pid"), {})) for process in snapshot.get("processes", [])]
         if gpu_only:
@@ -194,6 +200,26 @@ class MonitorController:
         self.settings = updated
         self.fleet.configure(updated.get("fleet", []))
         return updated
+
+
+class VitalHTTPServer(ThreadingHTTPServer):
+    def server_bind(self) -> None:
+        if sys.platform == "win32":
+            # Winsock can still bind a specific address after a non-exclusive
+            # wildcard listener. Check only the endpoint we are about to use.
+            host, port = self.server_address[:2]
+            if port:
+                endpoint = ("127.0.0.1" if host in ("", "0.0.0.0") else host, port)
+                with socket.socket(self.address_family, self.socket_type) as probe:
+                    probe.settimeout(.25)
+                    occupied = probe.connect_ex(endpoint) == 0
+                if occupied:
+                    raise OSError(errno.EADDRINUSE, f"Address already in use: {host}:{port}")
+            # Exclusive use prevents subsequent sharing of the same endpoint.
+            self.allow_reuse_address = False
+            self.allow_reuse_port = False
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
 
 
 def make_server(controller: MonitorController, host: str = "127.0.0.1", port: int = 8765) -> ThreadingHTTPServer:
@@ -318,7 +344,7 @@ def make_server(controller: MonitorController, host: str = "127.0.0.1", port: in
             except (OSError, sqlite3.Error) as error:
                 self.json({"error": str(error)}, 503)
 
-    server = ThreadingHTTPServer((host, port), Handler)
+    server = VitalHTTPServer((host, port), Handler)
     server.daemon_threads = True
     return server
 

@@ -205,7 +205,7 @@ async function loadProcesses() {
 function renderProcesses(data) {
   state.processes=data.rows;
   const focused=document.activeElement?.dataset.pid;
-  $('#process-rows').innerHTML=data.rows.length?data.rows.map(p=>`<tr data-process="${p.pid}"><td><button class="process-name" data-pid="${p.pid}" title="${esc(p.name)}">${esc(p.name||'—')}</button></td><td class="muted">${p.pid}</td><td class="cpu-value">${pct(p.cpu)}%</td><td class="table-number">${size(p.memory)}</td><td class="table-number">${p.gpu_memory?size(p.gpu_memory):'—'}</td><td class="muted">${esc(p.user||'—')}</td><td class="muted">${esc(processStatus(p.status))}</td></tr>`).join(''):`<tr><td class="empty-cell" colspan="7">${t('noProcesses')}</td></tr>`;
+  $('#process-rows').innerHTML=data.rows.length?data.rows.map(p=>`<tr data-process="${p.pid}"><td><button class="process-name" data-pid="${p.pid}" title="${esc(p.name)}">${esc(p.name||'—')}</button></td><td class="muted">${p.pid}</td><td class="cpu-value">${pct(p.cpu)}%</td><td class="table-number">${size(p.memory)}</td><td class="table-number">${finite(p.gpu_memory)?size(p.gpu_memory):'—'}</td><td class="muted">${esc(p.user||'—')}</td><td class="muted">${esc(processStatus(p.status))}</td></tr>`).join(''):`<tr><td class="empty-cell" colspan="7">${t('noProcesses')}</td></tr>`;
   if(focused)$$('.process-name').find(el=>el.dataset.pid===focused)?.focus({preventScroll:true});
   $('#process-count').textContent=data.total.toLocaleString(); $('#page-number').textContent=`${Math.floor(state.offset/25)+1} / ${Math.max(1,Math.ceil(data.total/25))}`;
   $('#previous').disabled=state.offset===0;$('#next').disabled=state.offset+25>=data.total;
@@ -218,7 +218,7 @@ function processStatus(status) {
 function detail(pid) {
   const p=state.processes.find(row=>row.pid===pid);if(!p)return;
   $('#detail-name').textContent=p.name||'—';$('#detail-pid').textContent=`PID ${p.pid}`;
-  const entries=[[t('user'),p.user],[t('state'),processStatus(p.status)],['CPU',pct(p.cpu)+'%'],['RAM',size(p.memory)],['VRAM',p.gpu_memory?size(p.gpu_memory):'—'],[t('threads'),p.threads],[t('parent'),p.ppid],[t('priority'),p.nice],[t('started'),time(p.create_time,true)]];
+  const entries=[[t('user'),p.user],[t('state'),processStatus(p.status)],['CPU',pct(p.cpu)+'%'],['RAM',size(p.memory)],['VRAM',finite(p.gpu_memory)?size(p.gpu_memory):'—'],[t('threads'),p.threads],[t('parent'),p.ppid],[t('priority'),p.nice],[t('started'),time(p.create_time,true)]];
   $('#detail-properties').innerHTML=entries.map(([label,value])=>`<dt>${esc(label)}</dt><dd>${esc(value??'—')}</dd>`).join('');
   $('#detail-command').textContent=p.command||p.name||'—';$('#copy-result').textContent='';$('#process-dialog').showModal();
 }
