@@ -11,7 +11,7 @@ $distPath = Join-Path $root 'dist'
 
 & $pythonPath -m PyInstaller --noconfirm --onefile --console --noupx `
     --name vital --icon (Join-Path $root 'docs\images\vital.ico') `
-    --collect-all textual --paths $root --distpath $distPath `
+    --collect-all textual --collect-data sysmon --paths $root --distpath $distPath `
     --workpath (Join-Path $buildPath 'work') --specpath $buildPath (Join-Path $root 'sysmon\__main__.py')
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

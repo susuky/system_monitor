@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 from collections import deque
+from copy import deepcopy
 from datetime import datetime
-from functools import lru_cache
+from functools import lru_cache, partial
 from ipaddress import ip_address
 import math
+import os
 from pathlib import Path
 import platform
 import shlex
+import sqlite3
 import threading
 import time
 
+import psutil
 from rich.table import Table
 from rich.text import Text
 from rich.style import Style
@@ -29,7 +33,8 @@ from textual.worker import Worker, WorkerState
 from .collector import Collector, vllm_launch_command
 from .formatting import memory_speed, number, size
 from .widgets import CommandDataTable, PlainDataTable
-from .settings import SettingsError, save_language, translate_status
+from .settings import DEFAULT_SETTINGS, SettingsError, SettingsWatcher, load_settings, save_language, translate_status
+from .processes import process_tree
 
 
 CYAN = "#52ded6"
@@ -175,16 +180,21 @@ class CommandScreen(ModalScreen):
     #command-text { height: auto; }
     """
 
-    def __init__(self, title, command, language):
+    def __init__(self, title, command, language, kill_target=None):
         super().__init__()
         self.command_title = title
         self.command = command
+        self.kill_target = kill_target
         self._bindings.key_to_bindings["escape"] = [
             Binding("escape", "dismiss", "Back" if language == "en" else "返回", key_display="Esc")
         ]
         self._bindings.key_to_bindings["ctrl+c"] = [
             Binding("ctrl+c", "copy_text", "Copy" if language == "en" else "複製", key_display="Ctrl+C")
         ]
+        if kill_target is not None:
+            self._bindings.key_to_bindings["k"] = [
+                Binding("k", "app.kill_process", "Kill" if language == "en" else "強制結束", key_display="K")
+            ]
 
     def compose(self) -> ComposeResult:
         with Vertical(id="command-dialog") as dialog:
@@ -204,12 +214,44 @@ class CommandScreen(ModalScreen):
                 self.dismiss()
 
 
+class KillScreen(ModalScreen[bool]):
+    AUTO_FOCUS = "#kill-cancel"
+    BINDINGS = [Binding("escape", "dismiss(False)", show=False)]
+    DEFAULT_CSS = """
+    KillScreen { align: center middle; background: #10151c 85%; }
+    #kill-dialog { width: 95%; max-width: 52; height: auto; padding: 1;
+                   border: solid #ff9393; border-title-color: #ff9393; background: #10151c; }
+    #kill-target { height: 1; margin-bottom: 1; }
+    #kill-actions { height: 3; align-horizontal: right; }
+    """
+
+    def __init__(self, pid, name):
+        super().__init__()
+        self.target = Text(f"PID {pid}  ·  {clean(name) or '—'}", overflow="ellipsis", no_wrap=True)
+
+    def compose(self) -> ComposeResult:
+        t = self.app.t
+        with Vertical(id="kill-dialog") as dialog:
+            dialog.border_title = t("強制結束程序？", "Kill process?")
+            yield Static(self.target, id="kill-target")
+            with Horizontal(id="kill-actions"):
+                yield Button(t("取消", "Cancel"), id="kill-cancel")
+                yield Button(t("強制結束", "Kill"), id="kill-confirm")
+
+    @on(Button.Pressed)
+    def choose(self, event):
+        self.dismiss(event.button.id == "kill-confirm")
+
+
 class SystemMonitorApp(App):
     TITLE = "vital"
     ENABLE_COMMAND_PALETTE = False
     CSS = """
     Screen { background: #10151c; color: #e8eff6; }
-    #top-line { height: 1; padding: 0 1; background: #171f29; }
+    #top-bar { height: 1; background: #171f29; }
+    #top-line { height: 1; width: 1fr; padding: 0 1; background: #171f29; }
+    #tools-menu { height: 1; min-width: 9; width: 9; padding: 0; margin: 0; }
+    #alert-indicator { height: 1; min-width: 4; width: 4; padding: 0; margin: 0; color: #ffcf70; display: none; }
     Tabs { height: 2; background: #10151c; }
     Tab { color: #a3b5c5; padding: 0 2; }
     Tab.-active { color: #10151c; background: #52ded6; text-style: bold; }
@@ -218,6 +260,7 @@ class SystemMonitorApp(App):
     .summary { border: solid #455766; padding: 0 1; height: 6; border-title-color: #a3b5c5; }
     #summary-cpu { border-subtitle-align: right; border-subtitle-color: #52ded6; }
     #summary-memory { border-subtitle-align: right; border-subtitle-color: #aff5cf; }
+    #quick-stats { display: none; height: 1; padding: 0 1; background: #171f29; }
     #content { height: 1fr; }
     #overview { overflow: hidden hidden; }
     #overview-top { height: 21; }
@@ -236,6 +279,9 @@ class SystemMonitorApp(App):
     #cpu-controls, #process-controls { height: 3; }
     Button { min-width: 14; height: 3; margin: 0 1 0 0; background: #20303e; color: #e8eff6; border: none; }
     Button:focus { background: #335564; text-style: bold; }
+    #kill-actions Button { min-width: 10; }
+    #kill-confirm { background: #702c36; margin-right: 0; }
+    #kill-confirm:focus { background: #a44350; }
     Checkbox { background: #10151c; border: none; height: 3; padding: 0; }
     Input { height: 3; border: solid #344657; background: #171f29; }
     Input:focus { border: solid #52ded6; }
@@ -276,7 +322,14 @@ class SystemMonitorApp(App):
     .narrow #process-panel { height: 16; }
     .narrow #filesystem-panel { height: 10; }
     .narrow #process-count { display: none; }
-    .compact #summary { display: none; }
+    .compact #summary, .phone #summary { display: none; }
+    .compact #quick-stats, .phone #quick-stats { display: block; }
+    .phone #quick-stats { height: 2; }
+    .phone Tab { padding: 0 1; }
+    .phone #sort-cpu, .phone #sort-memory { min-width: 7; width: 7; }
+    .phone #cpu-panel { height: 13; }
+    .phone #gpu-panel { height: 16; }
+    .phone #core-controls Button, .phone #core-controls Checkbox { min-width: 10; padding: 0; }
     """
     BINDINGS = [
         Binding("ctrl+c", "quit", "離開", show=False, priority=True),
@@ -286,11 +339,16 @@ class SystemMonitorApp(App):
             ("overview", "cpu", "processes", "gpu", "storage", "hardware"), 1)],
     ]
 
-    def __init__(self, interval=1.0, language="zh-TW", demo_gpus=0):
+    def __init__(self, interval=1.0, language="zh-TW", demo_gpus=0, settings=None):
         super().__init__()
         self.language = language
         self.interval = interval
         self.demo_gpus = demo_gpus
+        self.settings = deepcopy(DEFAULT_SETTINGS if settings is None else settings)
+        self.settings.update(language=language, interval=interval)
+        self.tree_mode = False
+        self.recording_error = None
+        self._tool_target = None
         self.snapshot = None
         self.latest = None
         self.sampling_error = None
@@ -307,6 +365,8 @@ class SystemMonitorApp(App):
         self.table_signatures = {}
         self.table_selection = {}
         self.table_scroll = {}
+        self.overview_cursor_key = None
+        self.overview_selected = False
 
     def update_text(self, identifier, content, *, layout=False):
         widget = self.query_one(f"#{identifier}", Static)
@@ -337,12 +397,29 @@ class SystemMonitorApp(App):
                 ("processes", self.t("程序", "Processes")), ("gpu", "GPU"),
                 ("storage", self.t("磁碟 / 網路", "Disk / Network")), ("hardware", self.t("硬體", "Hardware")))
 
+    def navigation_labels(self, phone):
+        if phone:
+            return self.t(("概覽", "CPU", "程序", "GPU", "I/O", "硬體"),
+                          ("Home", "CPU", "Proc", "GPU", "I/O", "Info"))
+        return tuple(label for _, label in self.pages())
+
+    def update_navigation(self, width=None):
+        phone = (self.size.width if width is None else width) < 60
+        for i, ((name, _), label) in enumerate(zip(self.pages(), self.navigation_labels(phone)), 1):
+            self.query_one(f"#tab-{name}", Tab).label = f"{i}{'' if phone else ' '}{label}"
+        self.query_one("#sort-cpu", Button).label = "CPU ↓" if phone else "CPU% ↓"
+        self.query_one("#sort-memory", Button).label = "RAM ↓" if phone else self.t("記憶體 ↓", "Memory ↓")
+
     def get_default_screen(self):
         return DashboardScreen(id="_default")
 
     def compose(self) -> ComposeResult:
-        yield Static(self.t("讀取系統資料…", "Reading system data…"), id="top-line")
+        with Horizontal(id="top-bar"):
+            yield Static(self.t("讀取系統資料…", "Reading system data…"), id="top-line")
+            yield Button("!0", id="alert-indicator")
+            yield Button(self.t("F2 工具", "F2 Tools"), id="tools-menu")
         yield Tabs(*[Tab(f"{i} {label}", id=f"tab-{name}") for i, (name, label) in enumerate(self.pages(), 1)], id="navigation")
+        yield Static(id="quick-stats")
         with Grid(id="summary"):
             for name in ("cpu", "memory", "gpu", "network"):
                 yield Static(id=f"summary-{name}", classes="summary")
@@ -464,7 +541,7 @@ class SystemMonitorApp(App):
         if self.table_signatures.get(identifier) == signature:
             return
         self.table_scroll[identifier] = table.scroll_offset
-        if table.row_count and identifier != "overview-processes":
+        if table.row_count and table.is_valid_coordinate(table.cursor_coordinate):
             self.table_selection[identifier] = table.coordinate_to_cell_key(table.cursor_coordinate).row_key.value
         table.clear(columns=True)
         self.table_cache.pop(identifier, None)
@@ -482,8 +559,9 @@ class SystemMonitorApp(App):
         self.query_one("#detail-core-sort", Button).label = label
 
     def apply_language(self):
-        for i, (name, label) in enumerate(self.pages(), 1):
-            self.query_one(f"#tab-{name}", Tab).label = f"{i} {label}"
+        self.update_navigation()
+        self.query_one('#tools-menu', Button).label = self.t('F2 工具', 'F2 Tools')
+        self.query_one("#alert-indicator", Button).tooltip = self.t("進行中的警報", "Active alerts")
         for identifier, title in (("cpu-panel", self.t("CPU 核心", "CPU cores")), ("gpu-panel", "GPU"),
                                   ("process-panel", self.t("程序", "Processes")), ("filesystem-panel", self.t("磁碟", "Disks")),
                                   ("summary-cpu", "CPU"), ("summary-memory", self.t("記憶體", "Memory")),
@@ -495,11 +573,14 @@ class SystemMonitorApp(App):
             field = self.query_one(f"#{name}", Input)
             field.placeholder = self.t("搜尋程序 / PID / 使用者", "Search process / PID / user")
             field.tooltip = self.t("搜尋名稱、指令、PID 或使用者", "Search name, command, PID or user")
-        self.query_one("#sort-memory", Button).label = self.t("記憶體 ↓", "Memory ↓")
         for table in self.query(CommandDataTable):
             table._bindings.key_to_bindings["enter"] = [
                 Binding("enter", "select_cursor", self.t("完整指令", "Full command"), key_display="Enter")
             ]
+            if table.id in PROCESS_TABLES:
+                table._bindings.key_to_bindings["k"] = [
+                    Binding("k", "app.kill_process", self.t("強制結束", "Kill"), key_display="K")
+                ]
         for identifier, label in (("storage-label", self.t("磁碟容量", "Disk capacity")),
                                   ("io-label", self.t("磁碟 I/O", "Disk I/O")),
                                   ("network-label", self.t("網路介面", "Network interfaces"))):
@@ -519,32 +600,77 @@ class SystemMonitorApp(App):
         self.update_core_order_labels()
         for key, action, label in (("q", "quit", self.t("離開", "Quit")), ("space", "pause", self.t("暫停/恢復", "Pause/Resume")),
                                    ("slash", "search", self.t("搜尋", "Search")), ("c", "sort_cpu", self.t("CPU 排序", "Sort CPU")),
-                                   ("m", "sort_memory", self.t("記憶體排序", "Sort memory")), ("l", "language", self.t("English", "繁體中文"))):
+                                   ("m", "sort_memory", self.t("記憶體排序", "Sort memory")), ("l", "language", self.t("English", "繁體中文")),
+                                   ("f2", "tools", self.t("工具", "Tools")), ("h", "history", self.t("歷史", "History")),
+                                   ("a", "alerts", self.t("警報", "Alerts")), ("s", "settings", self.t("設定", "Settings")),
+                                   ("d", "inspect_process", self.t("診斷", "Details")), ("t", "tree", self.t("程序樹", "Tree")),
+                                   ("w", "web", self.t("網頁", "Web")), ("question_mark", "help", self.t("快捷鍵", "Keys"))):
             # bind() appends, leaving the original description first in the footer.
-            self._bindings.key_to_bindings[key] = [Binding(key, action, label)]
+            self._bindings.key_to_bindings[key] = [Binding(key, action, label,
+                show=key in ("q", "space", "slash", "f2", "d", "h", "a", "l"))]
         self.refresh_bindings()
         self.draw()
 
     def on_mount(self):
-        self.apply_language()
-        self.query_one("#overview-processes", DataTable).focus(scroll_visible=False)
         self.default_screen.set_class(self.size.width < 110, "narrow")
+        self.default_screen.set_class(self.size.width < 60, "phone")
         self.default_screen.set_class(self.size.height < 32, "compact")
+        self.apply_language()
+        self.query_one("#overview" if self.size.width < 60 else "#overview-processes").focus(scroll_visible=False)
         self.collect()
 
     @work(thread=True, exit_on_error=False)
     def collect(self):
         collector = Collector(demo_gpus=self.demo_gpus)
+        from .history import MonitoringSession
+        monitoring = None
+        configured = self.settings
+        watcher = SettingsWatcher()
+        saved_interval = self.interval
+        try:
+            saved_interval = load_settings()["interval"]
+            monitoring = MonitoringSession(settings=configured, path=configured.get("history_path"))
+        except (OSError, ValueError, sqlite3.Error) as error:
+            self.recording_error = str(error)
+            self.call_from_thread(self.notify, self.t("歷史記錄無法啟動：", "Could not start recording: ") + str(error), severity="error")
         try:
             while not self.stop_sampling.is_set():
                 started = time.monotonic()
+                try:
+                    changed_settings = watcher.poll()
+                    if changed_settings is not None:
+                        persisted_interval = changed_settings["interval"]
+                        if persisted_interval == saved_interval:
+                            changed_settings["interval"] = self.interval
+                        saved_interval = persisted_interval
+                        self.call_from_thread(self.apply_settings, changed_settings)
+                except SettingsError as error:
+                    self.call_from_thread(self.notify, self.t("設定無法套用：", "Could not apply settings: ") + str(error), severity="error")
                 data = collector.sample()
+                if monitoring is not None:
+                    try:
+                        if self.settings is not configured:
+                            monitoring.configure(self.settings)
+                            configured = self.settings
+                        host_id = "demo:" + data["hostname"] if self.demo_gpus else "local"
+                        new_events = monitoring.ingest(data, host_id=host_id)
+                        if new_events:
+                            self.call_from_thread(self.notify_events, new_events)
+                        active_events = monitoring.store.events(active_only=True)
+                        self.call_from_thread(self.set_alert_count, len(active_events))
+                        self.recording_error = None
+                    except (OSError, ValueError, sqlite3.Error) as error:
+                        if self.recording_error != str(error):
+                            self.call_from_thread(self.notify, self.t("歷史記錄失敗：", "Recording failed: ") + str(error), severity="error")
+                        self.recording_error = str(error)
                 if self.stop_sampling.is_set():
                     break
                 self.call_from_thread(self.accept_snapshot, data)
                 self.stop_sampling.wait(max(0.05, self.interval - (time.monotonic() - started)))
         finally:
             collector.close()
+            if monitoring is not None:
+                monitoring.close()
 
     def on_worker_state_changed(self, event: Worker.StateChanged):
         if self.is_running and event.state == WorkerState.ERROR:
@@ -592,7 +718,16 @@ class SystemMonitorApp(App):
 
     def on_resize(self, event):
         self.default_screen.set_class(event.size.width < 110, "narrow")
+        phone = event.size.width < 60
+        was_phone = self.default_screen.has_class("phone")
+        self.default_screen.set_class(phone, "phone")
         self.default_screen.set_class(event.size.height < 32, "compact")
+        if phone != was_phone:
+            self.update_navigation(event.size.width)
+            if not phone:
+                for identifier in ("process-table", "gpu-processes"):
+                    if self.table_sorts.get(identifier, ("", False))[0] == "name":
+                        self.table_sorts.pop(identifier)
         if self.snapshot:
             self.call_after_refresh(self.draw)
 
@@ -612,10 +747,18 @@ class SystemMonitorApp(App):
                                        (datetime.fromtimestamp(data["timestamp"]).strftime("%H:%M:%S"), MINT),
                                        (f"  │  {self.t('開機', 'Up')} {days}d {hours:02}:{remainder // 60:02}", MUTED)),
                          self.query_one("#top-line").content_size.width)
+        if self.size.width < 60:
+            header = aligned(Text.assemble((self.TITLE, f"bold {CYAN}"), f"  {clean(data['hostname'])}"),
+                             Text.assemble((state, CYAN), "  ", (datetime.fromtimestamp(data["timestamp"]).strftime("%H:%M:%S"), MINT)),
+                             self.query_one("#top-line").content_size.width)
+        if self.recording_error:
+            header.append(self.t(" · 記錄失敗", " · Recording failed"), style=RED)
         self.update_text("top-line", header)
         if self.sampling_error:
             self.draw_error()
-        if self.size.height >= 32:
+        if self.size.height < 32 or self.size.width < 60:
+            self.draw_quick_stats()
+        else:
             self.draw_summary()
         active = self.query_one("#content", ContentSwitcher).current
         if active == "overview":
@@ -731,6 +874,28 @@ class SystemMonitorApp(App):
             lines.append(row)
         self.update_block("filesystems", Text("\n", no_wrap=True, overflow="ellipsis").join(lines))
 
+    def draw_quick_stats(self):
+        data = self.snapshot
+        memory = data["memory"]
+        used, shared, _, _ = memory_segments(memory)
+        ram = (used + (shared or 0)) / memory["total"] * 100 if memory["total"] else None
+        gpu_loads = [g["utilization"] for g in data["gpus"] if g["utilization"] is not None]
+        vram_loads = [100 * g["memory_used"] / g["memory_total"] for g in data["gpus"]
+                      if not g.get("memory_shared") and g.get("memory_total") and g.get("memory_used") is not None]
+        gpu = max(gpu_loads, default=None)
+        vram = max(vram_loads, default=None)
+        swap = memory["swap"]["percent"] if memory["swap"]["total"] else None
+
+        def stat(label, value, color, *, capacity=False):
+            return Text.assemble((label + " ", MUTED), (number(value, "%", digits=0),
+                                  RED if capacity and value is not None and value >= 90 else color))
+
+        first = Text("  ").join((stat("CPU", data["cpu"]["percent"], CYAN), stat("RAM", ram, MINT, capacity=True),
+                                 stat("GPU" if len(data["gpus"]) <= 1 else "GPU↑", gpu, AMBER)))
+        second = Text("  ").join((stat("VRAM" if len(data["gpus"]) <= 1 else "VRAM↑", vram, AMBER, capacity=True),
+                                  stat("Swap", swap, MINT, capacity=True)))
+        self.update_text("quick-stats", Text("\n" if self.size.width < 60 else "  ").join((first, second)))
+
     def draw_summary(self):
         data = self.snapshot
         cpu, memory = data["cpu"], data["memory"]
@@ -822,7 +987,7 @@ class SystemMonitorApp(App):
             panel.styles.height = "1fr"
         else:
             self.query_one("#overview-top").styles.height = "auto"
-            panel.styles.height = rows * 2 + 5
+            panel.styles.height = min(rows * 2 + 5, 13) if self.size.width < 60 else rows * 2 + 5
         spacious = narrow or top_height >= rows * 2 + 4
         grid = Text()
         bar_width = max(3, width // columns - id_width - 11)
@@ -896,6 +1061,17 @@ class SystemMonitorApp(App):
             if not gpu.get("memory_shared"):
                 vram = Text.assemble((self.t("顯存 ", "VRAM "), MUTED), number(gpu.get("memory_frequency_mhz"), " MHz", 0))
                 clocks.append("  " if clocks.cell_len + vram.cell_len + 2 <= width else "\n").append_text(vram)
+            if not compact and self.size.width < 60:
+                memory_label = self.t("記憶體", "RAM") if gpu.get("memory_shared") else "VRAM"
+                values = Text.assemble((f"GPU {number(gpu['utilization'], '%', 0)} ", AMBER),
+                                       meter(gpu["utilization"], max(3, width - 11), AMBER))
+                memory = Text.assemble((memory_label + " ", MUTED), memory_text)
+                sensors = Text.assemble((self.t("溫度 ", "Temp "), MUTED), number(gpu["temperature"], "°C", 0),
+                                        (self.t("  功率 ", "  Power "), MUTED), number(gpu["power_watts"], " W", 0))
+                fan = Text.assemble((self.t("風扇 ", "Fan "), MUTED), number(gpu["fan_percent"], "%", 0),
+                                    (self.t("  上限 ", "  Limit "), MUTED), number(gpu["power_limit_watts"], " W", 0))
+                elements.extend([title, values, memory, sensors, fan, clocks, Text("")])
+                continue
             if not compact:
                 memory_label = self.t("記憶體", "Memory") if gpu.get("memory_shared") else self.t("顯存", "VRAM")
                 headers = ("GPU%", memory_label, self.t("溫度", "Temp"),
@@ -953,7 +1129,13 @@ class SystemMonitorApp(App):
         labels = ["PID", self.t("使用者", "User"), self.t("卡號", "Dev"), self.t("類型", "Type"), "GPU%",
                   self.t("顯存", "GPU memory"), "CPU%", self.t("主記憶體", "Host memory"), self.t("指令", "Command")]
         keys = ("pid", "user", "device", "type", "gpu", "memory", "cpu", "host_memory", "command")
-        self.configure_table("gpu-processes", list(zip(keys, labels, [*widths, None])))
+        columns = list(zip(keys, labels, [*widths, None]))
+        phone = self.size.width < 60
+        if phone:
+            columns = [columns[0], ("gpu", "GPU%", 6), ("memory", "VRAM", 8),
+                       ("name", self.t("名稱", "Name"), 9), columns[2], columns[1],
+                       columns[3], columns[6], columns[7], columns[8]]
+        self.configure_table("gpu-processes", columns)
         kinds = self.t({"C": "運算", "G": "圖形", "C+G": "運算/圖形"}, {"C": "Compute", "G": "Graphics", "C+G": "C+G"})
         processes = [
             {**p, "device": gpu["index"], "gpu": p.get("gpu_utilization"), "type": kinds.get(p["type"], p["type"]),
@@ -964,20 +1146,30 @@ class SystemMonitorApp(App):
         rows = []
         for p in self.sorted_rows("gpu-processes", processes, dict.get):
             memory = size(p["memory"])
-            if p.get("memory_percent") is not None:
+            if phone:
+                memory = memory.replace(" ", "")
+            elif p.get("memory_percent") is not None:
                 memory += f" {p['memory_percent']:.0f}%"
-            rows.append((f"{p['device']}:{p['pid']}", [str(p["pid"]), Text(p["user"] or "—"), str(p["device"]),
-                         p["type"], number(p["gpu"], digits=0), memory, number(p.get("cpu")),
-                         size(p.get("host_memory")), Text(p["command"] or "—")]))
+            values = {"pid": str(p["pid"]), "user": Text(p["user"] or "—"), "device": str(p["device"]),
+                      "type": p["type"], "gpu": number(p["gpu"], digits=0), "memory": memory,
+                      "name": clean(p["name"]), "cpu": number(p.get("cpu")),
+                      "host_memory": size(p.get("host_memory")), "command": Text(p["command"] or "—")}
+            rows.append((f"{p['device']}:{p['pid']}", [values[key] for key, _, _ in columns]))
         self.sync_table("gpu-processes", rows)
         self.update_gpu_command()
 
     def draw_processes(self, identifier, limit=None):
         search_id = "#overview-search" if identifier == "overview-processes" else "#search"
         search = self.query_one(search_id, Input).value.casefold().strip()
-        widths = [8, 10, 8, 10, 10]
-        labels = ["PID", self.t("使用者", "User"), "CPU%", self.t("記憶體", "Memory"), self.t("狀態", "State"), self.t("程序", "Command")]
-        self.configure_table(identifier, list(zip(("pid", "user", "cpu", "memory", "status", "command"), labels, [*widths, None])))
+        columns = [
+            ("pid", "PID", 8), ("user", self.t("使用者", "User"), 10),
+            ("cpu", "CPU Σ%" if self.tree_mode else "CPU%", 8), ("memory", "RAM Σ" if self.tree_mode else self.t("記憶體", "Memory"), 10),
+            ("status", self.t("狀態", "State"), 10), ("command", self.t("程序", "Command"), None),
+        ]
+        if self.size.width < 60:
+            columns = [columns[0], ("cpu", "CPU Σ%" if self.tree_mode else "CPU%", 6), ("memory", "RAM Σ" if self.tree_mode else "RAM", 8),
+                       ("name", self.t("名稱", "Name"), 9), columns[1], columns[4], columns[5]]
+        self.configure_table(identifier, columns)
         processes = [p for p in self.snapshot["processes"] if not search or search in f"{p['pid']} {p['user']} {p['name']} {p['command']}".casefold()]
         processes.sort(key=lambda p: (-(p["cpu"] if p["cpu"] is not None else -1), p["pid"]))
         states = {"running": "執行中", "sleeping": "睡眠", "disk-sleep": "I/O 等待", "stopped": "已停止", "zombie": "殭屍", "idle": "閒置"}
@@ -989,14 +1181,23 @@ class SystemMonitorApp(App):
                 return states.get(process["status"], process["status"])
             return process[key]
 
-        processes = self.sorted_rows(identifier, processes, process_value)
+        if self.tree_mode:
+            order = self.column_sort(identifier) or ("cpu", True)
+            processes = process_tree(self.snapshot["processes"], sort_by=order[0], reverse=order[1], query=search)
+        else:
+            processes = self.sorted_rows(identifier, processes, process_value)
         rows = []
-        for index, p in enumerate(processes[:limit]):
-            # The overview follows rank; reuse its slots when a different PID
-            # enters the top 100. The full process page keeps PID selection.
-            key = str(index) if identifier == "overview-processes" else str(p["pid"])
-            rows.append((key, [str(p["pid"]), p["user"], number(p["cpu"]), size(p["memory"]),
-                               process_value(p, "status"), process_value(p, "command")]))
+        for p in processes[:limit]:
+            # Sorting must preserve the chosen process, including on Overview.
+            cpu_value = p.get("subtree_cpu") if self.tree_mode else p["cpu"]
+            memory_value = p.get("subtree_memory") if self.tree_mode else p["memory"]
+            values = {"pid": str(p["pid"]), "user": p["user"], "cpu": number(cpu_value),
+                      "memory": size(memory_value).replace(" ", "") if self.size.width < 60 else size(memory_value), "name": p["name"],
+                      "status": process_value(p, "status"), "command": process_value(p, "command")}
+            if self.tree_mode:
+                values["command"] = "  " * min(p["depth"], 12) + ("└ " if p["depth"] else "") + values["command"]
+                values["name"] = p.get("tree_name", p["name"])
+            rows.append((str(p["pid"]), [values[key] for key, _, _ in columns]))
         self.sync_table(identifier, rows)
         if identifier == "overview-processes":
             self.update_text("overview-process-count", f"{min(len(processes), 100)} / {len(processes)}", layout=True)
@@ -1010,8 +1211,16 @@ class SystemMonitorApp(App):
         current = dict(rows)
         removed = previous.keys() - current.keys()
         selected = self.table_selection.pop(identifier, None)
-        if identifier != "overview-processes" and table.row_count and table.cursor_row < table.row_count:
+        if table.row_count and table.is_valid_coordinate(table.cursor_coordinate):
             selected = table.coordinate_to_cell_key(table.cursor_coordinate).row_key.value
+        overview = identifier == "overview-processes"
+        if overview:
+            # Keep the default view ranked from the top until the user moves
+            # its selection. Afterwards follow that PID through live ranking.
+            if selected is not None and selected != self.overview_cursor_key:
+                self.overview_selected = True
+            if not self.overview_selected:
+                selected = None
         with self.batch_update():
             for key in removed:
                 table.remove_row(key)
@@ -1038,6 +1247,12 @@ class SystemMonitorApp(App):
                 # Textual 6's move_cursor(scroll=False) still scrolls from its
                 # reactive watcher. Keep the viewport steady during live sorting.
                 table.set_reactive(DataTable.cursor_coordinate, Coordinate(table.get_row_index(selected), table.cursor_column))
+            elif overview:
+                self.overview_selected = False
+                if rows:
+                    table.set_reactive(DataTable.cursor_coordinate, Coordinate(0, table.cursor_column))
+        if overview:
+            self.overview_cursor_key = selected if selected in current else next(iter(current), None)
         self.table_cache[identifier] = current
         if identifier in self.table_scroll:
             offset = self.table_scroll.pop(identifier)
@@ -1133,8 +1348,10 @@ class SystemMonitorApp(App):
     def tab_changed(self, event):
         self.query_one("#content", ContentSwitcher).current = event.tab.id.removeprefix("tab-")
         self.draw()
-        identifier = {"tab-overview": "overview-processes", "tab-processes": "process-table", "tab-gpu": "gpu-processes",
-                      "tab-storage": "storage-network-processes"}.get(event.tab.id)
+        identifier = {"tab-overview": "overview" if self.size.width < 60 else "overview-processes",
+                      "tab-cpu": "cpu-detail-table", "tab-processes": "process-table",
+                      "tab-gpu": "gpu-processes", "tab-storage": "storage-network-processes",
+                      "tab-hardware": "hardware"}.get(event.tab.id)
         if event.tab.id == "tab-processes" and self._search_on_process_page:
             identifier = "search"
         self._search_on_process_page = False
@@ -1158,7 +1375,7 @@ class SystemMonitorApp(App):
     def action_search(self):
         page = self.query_one("#content", ContentSwitcher).current
         if page == "overview":
-            self.query_one("#overview-search", Input).focus(scroll_visible=False)
+            self.query_one("#overview-search", Input).focus(scroll_visible=self.size.width < 60)
         elif page == "processes":
             self.query_one("#search", Input).focus(scroll_visible=False)
         else:
@@ -1166,10 +1383,13 @@ class SystemMonitorApp(App):
             self.action_page("processes")
 
     def action_clear_search(self):
+        page = self.query_one("#content", ContentSwitcher).current
+        if page not in ("overview", "processes"):
+            return
         self.query_one("#search", Input).value = ""
         self.query_one("#overview-search", Input).value = ""
-        identifier = "overview-processes" if self.query_one("#content", ContentSwitcher).current == "overview" else "process-table"
-        self.query_one(f"#{identifier}", DataTable).focus(scroll_visible=False)
+        identifier = "overview-processes" if page == "overview" else "process-table"
+        self.query_one(f"#{identifier}", DataTable).focus(scroll_visible=self.size.width < 60)
 
     @on(Input.Changed, "#search")
     @on(Input.Changed, "#overview-search")
@@ -1188,6 +1408,7 @@ class SystemMonitorApp(App):
             save_language(self.language)
         except SettingsError as error:
             self.notify(self.t("無法儲存語言設定：", "Could not save language: ") + str(error), severity="error")
+        self.settings = {**self.settings, "language": self.language}
         self.apply_language()
 
     @on(Button.Pressed, "#sort-cpu")
@@ -1204,7 +1425,8 @@ class SystemMonitorApp(App):
         self.hot_first = not self.hot_first
         self.set_table_sort("cpu-detail-table", None)
 
-    @on(Checkbox.Changed)
+    @on(Checkbox.Changed, "#core-busy")
+    @on(Checkbox.Changed, "#detail-core-busy")
     def busy_changed(self, event):
         if event.value != event.checkbox.value:
             return
@@ -1216,7 +1438,7 @@ class SystemMonitorApp(App):
                     other.value = event.value
         self.draw()
 
-    def show_command(self, process, device=None):
+    def show_command(self, process, device=None, *, allow_kill=False):
         title = f"PID {process['pid']}"
         command = clean(process.get("command") or process["name"]) or "—"
         if device is not None:
@@ -1227,7 +1449,52 @@ class SystemMonitorApp(App):
                     pid, args = launch
                     label = self.t("上層程序", "Ancestor process")
                     command += f"\n\n{label} PID {pid}\n{clean(args)}"
-        self.push_screen(CommandScreen(title, command, self.language))
+        target = process if allow_kill and process.get("create_time") is not None else None
+        self.push_screen(CommandScreen(title, command, self.language, target))
+
+    def process_for_row(self, table, row_key):
+        pid = int(str(table.get_cell(row_key, "pid")))
+        return next((p for p in self.snapshot["processes"] if p["pid"] == pid), None)
+
+    def action_kill_process(self):
+        if isinstance(self.screen, CommandScreen):
+            target = self.screen.kill_target
+        else:
+            table = self.focused
+            if not isinstance(table, DataTable) or table.id not in PROCESS_TABLES:
+                return
+            if not self.snapshot or not table.is_valid_coordinate(table.cursor_coordinate):
+                self.notify(self.t("請選取程序", "Select a process"), severity="warning")
+                return
+            key = table.coordinate_to_cell_key(table.cursor_coordinate).row_key
+            target = self.process_for_row(table, key)
+        if target is None:
+            return
+        pid, created = target["pid"], target.get("create_time")
+        if pid <= 1 or pid == os.getpid() or created is None:
+            self.notify(self.t(f"無法強制結束 PID {pid}", f"Cannot kill PID {pid}"), severity="error")
+            return
+        self.push_screen(KillScreen(pid, target["name"]), partial(self.finish_kill, pid, created))
+
+    def finish_kill(self, pid, created, confirmed):
+        if not confirmed:
+            return
+        try:
+            process = psutil.Process(pid)
+            # The row may be from a paused view or from before the dialog opened.
+            if abs(process.create_time() - created) >= 0.00001:
+                raise psutil.NoSuchProcess(pid)
+            process.kill()
+        except psutil.NoSuchProcess:
+            self.notify(self.t(f"PID {pid} 已失效", f"PID {pid} is no longer available"), severity="warning")
+        except psutil.AccessDenied:
+            self.notify(self.t(f"沒有權限結束 PID {pid}", f"Permission denied for PID {pid}"), severity="error")
+        except OSError:
+            self.notify(self.t(f"無法強制結束 PID {pid}", f"Cannot kill PID {pid}"), severity="error")
+        else:
+            if isinstance(self.screen, CommandScreen):
+                self.screen.dismiss()
+            self.notify(self.t(f"已送出強制結束指令給 PID {pid}", f"Kill sent to PID {pid}"))
 
     @on(DataTable.RowSelected, "#overview-processes")
     @on(DataTable.RowSelected, "#process-table")
@@ -1242,10 +1509,9 @@ class SystemMonitorApp(App):
         elif event.data_table.id == "storage-network-processes":
             self.action_network_command(int(event.row_key.value))
         else:
-            pid = int(str(event.data_table.get_cell(event.row_key, "pid")))
-            process = next((p for p in self.snapshot["processes"] if p["pid"] == pid), None)
+            process = self.process_for_row(event.data_table, event.row_key)
             if process:
-                self.show_command(process)
+                self.show_command(process, allow_kill=True)
 
     def action_gpu_command(self, device, pid):
         if not self.snapshot:
@@ -1271,10 +1537,10 @@ class SystemMonitorApp(App):
         if not self.snapshot:
             return
         table = self.query_one("#process-table", DataTable)
-        command = ""
-        if table.row_count:
-            key = table.coordinate_to_cell_key(table.cursor_coordinate).row_key.value
-            process = next((p for p in self.snapshot["processes"] if str(p["pid"]) == key), None)
+        command = self.t("找不到符合條件的程序", "No matching processes") if self.query_one("#search", Input).value.strip() else ""
+        if table.row_count and table.is_valid_coordinate(table.cursor_coordinate):
+            key = table.coordinate_to_cell_key(table.cursor_coordinate).row_key
+            process = self.process_for_row(table, key)
             if process:
                 command = f"PID {process['pid']}  ·  {process['threads'] if process['threads'] is not None else '—'} {self.t('執行緒', 'threads')}\n{clean(process['command'] or process['name'])}"
         self.update_text("process-command", Text(command), layout=True)
@@ -1296,3 +1562,106 @@ class SystemMonitorApp(App):
             key = table.coordinate_to_cell_key(table.cursor_coordinate).row_key
             command = f"PID {table.get_cell(key, 'pid')}\n{table.get_cell(key, 'command')}"
         self.update_text("network-command", Text(command), layout=True)
+
+    def apply_settings(self, settings):
+        self.settings = deepcopy(settings)
+        self.interval = settings["interval"]
+        self.language = settings["language"]
+        self.apply_language()
+
+    def notify_events(self, events):
+        from .screens import event_label
+        for event in events:
+            resolved = event.get("status") == "resolved" or event.get("resolved_at") is not None
+            label = event_label(event, self.language)
+            if resolved:
+                label += self.t(" · 已恢復", " · Recovered")
+            self.notify(label, severity="information" if resolved else "warning", timeout=8)
+
+    def set_alert_count(self, count):
+        button = self.query_one("#alert-indicator", Button)
+        button.label = f"!{count}"
+        button.display = count > 0
+
+    def history_store(self):
+        from .history import HistoryStore
+        return HistoryStore(self.settings.get("history_path"), retention_days=self.settings["retention_days"])
+
+    @on(Button.Pressed, "#tools-menu")
+    def action_tools(self):
+        from .screens import ToolsScreen
+        self._tool_target = self.selected_process()
+        self.push_screen(ToolsScreen(self.language))
+
+    def action_settings(self):
+        from .screens import SettingsScreen
+        self.push_screen(SettingsScreen(self.language))
+
+    def action_history(self):
+        from .screens import HistoryScreen
+        try:
+            host_id = "demo:" + self.snapshot["hostname"] if self.demo_gpus and self.snapshot else "local"
+            self.push_screen(HistoryScreen(self.history_store(), self.language, host_id))
+        except (OSError, sqlite3.Error) as error:
+            self.notify(self.t("無法開啟歷史：", "Could not open history: ") + str(error), severity="error")
+
+    @on(Button.Pressed, "#alert-indicator")
+    def action_alerts(self):
+        from .screens import AlertsScreen
+        try:
+            self.push_screen(AlertsScreen(self.history_store(), self.language))
+        except (OSError, sqlite3.Error) as error:
+            self.notify(self.t("無法開啟事件：", "Could not open alerts: ") + str(error), severity="error")
+
+    def selected_process(self):
+        if isinstance(self.screen, CommandScreen):
+            return self.screen.kill_target
+        if not self.snapshot:
+            return None
+        table = self.focused
+        if not isinstance(table, DataTable) or table.id not in (*PROCESS_TABLES, "gpu-processes"):
+            active = self.query_one("#content", ContentSwitcher).current
+            identifier = {"overview": "overview-processes", "processes": "process-table",
+                          "gpu": "gpu-processes"}.get(active)
+            if not identifier:
+                return self._tool_target
+            table = self.query_one("#" + identifier, DataTable)
+        if not table.row_count or not table.is_valid_coordinate(table.cursor_coordinate):
+            return None
+        key = table.coordinate_to_cell_key(table.cursor_coordinate).row_key
+        if table.id == "gpu-processes":
+            pid = int(key.value.split(":")[1])
+            return next((p for p in self.snapshot["processes"] if p["pid"] == pid), None)
+        return self.process_for_row(table, key)
+
+    def action_inspect_process(self):
+        from .screens import ProcessScreen
+        process = self.selected_process()
+        if process is None:
+            self.notify(self.t("請先選取程序", "Select a process first"), severity="warning")
+            return
+        self.push_screen(ProcessScreen(process, self.snapshot, self.language))
+
+    def action_tree(self):
+        self.tree_mode = not self.tree_mode
+        self.action_page("processes")
+        self.draw()
+        self.query_one("#process-table").focus()
+        self.query_one("#process-panel").border_title = self.t("程序樹", "Process tree") if self.tree_mode else self.t("程序", "Processes")
+        self.notify(self.t("程序樹", "Process tree") if self.tree_mode else self.t("程序清單", "Process list"))
+
+    def action_help(self):
+        text = self.t(
+            "1–6  切換頁面\n/  搜尋程序、PID、使用者或指令\nEnter  完整指令\nD  程序診斷與控制\nT  程序樹 / 清單\nH  歷史回看\nA  警報事件\nS  設定\nW  網頁與多主機\nSpace  暫停畫面（持續記錄）\nC / M  CPU / 記憶體排序\nK  強制結束選取的程序\nL  English\nEsc  返回 / 清除搜尋\nQ / Ctrl+C / 右鍵  離開",
+            "1–6  Switch page\n/  Search name, PID, user or command\nEnter  Full command\nD  Process details and controls\nT  Process tree / list\nH  History\nA  Alerts\nS  Settings\nW  Web dashboard and hosts\nSpace  Pause display (recording continues)\nC / M  Sort by CPU / memory\nK  Kill selected process\nL  繁體中文\nEsc  Back / clear search\nQ / Ctrl+C / right-click  Quit")
+        self.push_screen(CommandScreen(self.t("快捷鍵", "Shortcuts"), text, self.language))
+
+    @work(thread=True, exit_on_error=False, exclusive=True, group="web-launch")
+    def action_web(self):
+        from .launcher import open_dashboard
+        try:
+            url = open_dashboard(self.settings)
+        except (OSError, RuntimeError) as error:
+            self.call_from_thread(self.notify, self.t("網頁啟動失敗：", "Could not start dashboard: ") + str(error), severity="error")
+            return
+        self.call_from_thread(self.notify, self.t("網頁已開啟：", "Dashboard ready: ") + url, timeout=12)

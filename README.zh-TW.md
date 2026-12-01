@@ -4,7 +4,7 @@
 
 [English](README.md) | **繁體中文**
 
-Vital 是 Linux 和 Windows 的終端機系統監視器，同時顯示 CPU、NVIDIA GPU、記憶體、程序、磁碟與網路流量。預設每秒更新，提供繁體中文與英文介面，可輸出文字或 JSON。
+Vital 是 Linux 與 Windows 的系統監視器，提供終端機介面與桌面、手機可用的網頁。除了 CPU、NVIDIA GPU、記憶體、程序、磁碟與網路流量，也可回查歷史尖峰、追蹤警報及監看多台 SSH 主機。預設每秒更新，支援繁體中文與英文。
 
 ## 介面
 
@@ -36,7 +36,7 @@ Vital 是 Linux 和 Windows 的終端機系統監視器，同時顯示 CPU、NVI
 | 磁碟／網路 | 磁碟讀寫圖表、各裝置的 I/O 與 IOPS、掛載點容量，以及逐程序與介面的網路流量 |
 | 硬體 | CPU 型號與快取、系統版本、RAM 傳輸速率，以及記憶體用量、Cache 與 Swap |
 
-寬視窗會把核心負載排列成多欄；窄視窗改成可捲動的直向布局。低於 32 行時收起頂部摘要，記憶體明細仍可在「硬體」頁查看。
+寬視窗會把核心負載排列成多欄；窄視窗改成可捲動的直向版面。低於 32 行或 60 欄的終端會顯示精簡的 CPU、RAM、GPU、VRAM 與 Swap 摘要。手機尺寸的程序表和 GPU 程序表優先顯示 PID、使用率、記憶體與名稱。即時排行更新時，只要原先選取的程序仍在列表中，就會依 PID 保持選取。
 
 點擊概覽的網路程序名稱可開啟完整指令。按 `5` 看各程序的接收和傳送速率，依收發合計排序，點選一列或按 Enter 可開啟指令。
 
@@ -98,6 +98,21 @@ PowerShell 允許本機指令碼時，也可用 `.\vital.ps1` 啟動並傳入參
 .\vital.ps1 --json | ConvertFrom-Json
 ```
 
+### 從同一個 repo 部署 Windows
+
+Linux 與 Windows 的修改都放在這個 repo。部署腳本在原生 Windows 執行，透過既有 SSH 連線取得目前的來源，執行原生 Windows 測試、打包獨立執行檔，再更新並開啟桌面上的版本。
+
+已有 `ll1` SSH 別名時，可在 PowerShell 執行：
+
+```powershell
+scp ll1:/home/nvidia/ping/system_monitor/scripts/deploy_windows.py .\deploy_windows.py
+python .\deploy_windows.py --host ll1 --source /home/nvidia/ping/system_monitor --destination "$env:LOCALAPPDATA\VitalBuild"
+```
+
+使用 Git for Windows 的 SSH 時，加上 `--ssh "C:\Program Files\Git\usr\bin\ssh.exe"`；指定其他 SSH 設定檔可用 `--ssh-config "C:\path\to\config"`。`--prepare-only` 只同步來源及安裝打包相依套件，`--no-launch` 則完成桌面版安裝後不開啟視窗。
+
+目的地是打包目錄，每次部署會更新其中的 `source/`，Python 環境會保留。來源包含 SSH 主機 repo 目前的修改及未被 `.gitignore` 排除的新檔。完成的執行檔也會傳回該 repo 的 `dist/vital.exe`。
+
 ### Windows CPU 溫度
 
 HWiNFO 是選用元件，提供 Windows 的即時 CPU 封裝溫度。用 **Sensors-only** 模式開啟 HWiNFO，在 **Configure Sensors → HWiNFO Gadget** 勾選 **Enable reporting to Gadget**。Intel 選 CPU 的 DTS 群組下的 **CPU Package（CPU封裝）**，AMD 選 **CPU (Tctl/Tdie)**，再勾選該感測器的 **Report value in Gadget**。[HWiNFO Gadget 設定圖解](https://docs.rainmeter.net/tips/hwinfo/)
@@ -136,9 +151,17 @@ vital --lang zh-TW
 | 按鍵 | 功能 |
 | --- | --- |
 | `1`～`6` | 切換分頁 |
-| `Space` | 暫停／恢復畫面更新 |
+| `Space` | 暫停／恢復畫面更新；記錄繼續進行 |
+| `F2` | 開啟工具選單 |
+| `h` | 開啟歷史回看 |
+| `a` | 開啟警報事件 |
+| `s` | 開啟設定 |
+| `d` | 診斷與控制選取的程序 |
+| `t` | 切換程序樹／一般清單 |
+| `w` | 開啟網頁與 SSH 主機監控 |
+| `?` | 顯示快捷鍵 |
 | `/` | 搜尋程序 |
-| `Esc` | 關閉完整指令視窗，或清除搜尋並回到表格 |
+| `Esc` | 關閉目前的對話框，或清除搜尋並回到表格 |
 | `c`／`m` | 程序依 CPU／記憶體排序 |
 | `b` | 核心依編號／使用率排序 |
 | `l` | 切換英文／繁中並保存 |
@@ -146,12 +169,99 @@ vital --lang zh-TW
 | `←`／`→` | 橫向捲動表格，PID 保持可見 |
 | `Home`／`End` | 跳到表格欄位的開頭／結尾 |
 | `Enter` | 開啟選取程序的完整指令 |
+| `k` | 在「概覽」或「程序」頁強制結束選取的程序，送出前需確認 |
 | `Ctrl+C` | 在完整指令視窗複製反白文字；其他畫面則離開 |
 | `q` 或滑鼠右鍵 | 離開主畫面並結束 Vital |
 
 概覽與 CPU 頁面可勾選「>1%」篩選忙碌核心。程序總覽顯示前 100 筆；「程序」頁列出全部符合條件的程序，GPU 頁列出運算與圖形程序。
 
-完整指令視窗會自動換行；可拖曳選取文字，用方向鍵、`PageUp`／`PageDown` 或 `Home`／`End` 捲動，並在空白處按滑鼠右鍵關閉。概覽的 GPU 面板也可直接點 PID 或程序名稱開啟完整指令。
+完整指令視窗會自動換行。可拖曳選取文字，用方向鍵、`PageUp`／`PageDown` 或 `Home`／`End` 捲動，並在空白處按滑鼠右鍵關閉。概覽的 GPU 面板也可直接點 PID 或程序名稱開啟完整指令。從「概覽」或「程序」的程序清單開啟完整指令時，也可點選視窗底部的「強制結束」。
+
+## 程序診斷
+
+選取程序後按 `d`，查看執行檔、工作目錄、上層程序、已執行時間、優先等級、記憶體、執行緒、開啟的檔案、網路連線及 GPU 配置。按「重新整理」可讀取目前的明細。
+
+視窗提供「暫停」、「繼續」、「終止」、「強制結束」及低／正常／高優先等級。送出前確認畫面上的 PID 與指令；實際操作時會再次核對程序啟動時間，程序結束後若 PID 已被重用，就會拒絕操作。權限不足或程序已結束時，視窗會顯示原因。
+
+Linux 的低／正常／高優先對應 nice 10、0、−5，提高優先權需要作業系統授權。Windows 對應 Below Normal、Normal、High 優先類別。
+
+在「概覽」或「程序」按 `t`，可切換一般清單與程序樹。`CPU Σ%`、`RAM Σ` 包含該程序與所有子孫，每列代表一棵子樹。RAM 採各程序 RSS 加總，共享頁可能重複計入。搜尋時會保留符合程序的上層節點，方便追查啟動來源。
+
+## 歷史與警報
+
+預設開啟歷史記錄，**每 5 秒一筆、保留 7 天**。按 `s` 開啟「設定」，可調整更新間隔、記錄間隔、保留天數與警報條件。儲存後，正在執行的終端介面、網頁與 `--record` 都會套用變更。單項門檻留空即可停用該規則。
+
+按 `h` 選擇主機、時間範圍與指標，再選取一列，查看該指標達到尖峰時的程序。網頁可點圖表或拖曳時間軸回看，按「返回即時」恢復目前讀值。
+
+歷史快照保留 CPU 前八名、RAM 前八名及 GPU 程序，重複項目合併，並保存原始程序總數。歷史開啟時，警報新發生、出現新尖峰及恢復會額外保存當下取樣，讓事件回看對應到正確的數值與程序。
+
+長時間資料會依區間彙整：圖表顯示區間最高值，歷史 JSON API 同時提供平均值與最高值。`cpu_max_at`、`memory_max_at` 等欄位保留每個尖峰原始取樣的時間。網頁的「匯出 CSV」會下載所選主機與時間範圍的平均值、最高值及取樣數。
+
+按 `a` 查看持續中或過去的事件，包括主機、資源、門檻、尖峰及關聯程序。「標為已讀」會保存閱讀狀態；恢復後會更新同一筆事件。持續高讀值合併為一次事件，恢復後再次發生則建立新的未讀事件。
+
+| 條件 | 預設 |
+| --- | --- |
+| CPU 使用率 | 至少 95%，持續 30 秒 |
+| RAM 使用率 | 至少 90%，持續 30 秒 |
+| 顯存使用率 | 至少 95%，持續 30 秒 |
+| GPU 溫度 | 至少 85°C，持續 30 秒 |
+| 磁碟使用率 | 至少 90%，持續 30 秒 |
+| GPU 閒置且占用顯存 | 使用率不超過 5%，持續 300 秒，且運算程序至少配置 1 GiB |
+| SSH 主機離線 | 連線失敗時記錄，收到新資料後恢復 |
+
+關閉互動介面後若要繼續記錄，可另外執行：
+
+```bash
+vital --record
+```
+
+讓這個程序持續在另一個終端機或常駐工作階段中執行；它會沿用儲存的歷史與警報設定。互動介面的 `Space` 只暫停畫面，資料採集、歷史與警報會繼續運作。
+
+| 資料 | 位置 |
+| --- | --- |
+| Linux 與 Windows 設定 | `$XDG_CONFIG_HOME/vital/config.json`，預設為 `~/.config/vital/config.json` |
+| Linux 歷史 | `$XDG_DATA_HOME/vital/history.sqlite3`，預設為 `~/.local/share/vital/history.sqlite3` |
+| Windows 歷史 | `%LOCALAPPDATA%\vital\history.sqlite3`；有設定 `XDG_DATA_HOME` 時優先使用 |
+
+歷史與事件存放在執行記錄器或網頁監控的主機。SSH 的 `--agent` 串流會將即時取樣送到該網頁監控端。使用模擬 GPU 時，歷史會另列為 `demo:` 主機。
+
+## 網頁、多主機與手機
+
+按 `w` 啟動或開啟背景網頁監控；關閉終端介面後，網頁的採集程序會繼續運作。也可以直接啟動網頁伺服器：
+
+```bash
+vital --web
+```
+
+開啟 [http://127.0.0.1:8765](http://127.0.0.1:8765)。桌面與手機版面都可切換主機、查看資源圖、搜尋程序、回看歷史、處理事件、調整設定及匯出 CSV。可用 `--port` 改變連接埠。
+
+### 新增 SSH 主機
+
+先在遠端主機安裝 Vital，並使用已能直接連線、不需互動輸入密碼的 SSH 連線。網頁中點「主機 → ＋」，或「設定 → SSH 主機 → 新增主機」。
+
+| 欄位 | 範例 |
+| --- | --- |
+| 名稱 | GPU workstation |
+| SSH 連線 | `user@gpu-server`，或既有 SSH 別名 |
+| Agent 指令 | `vital --agent --interval 2` |
+
+遠端 SSH shell 的 `PATH` 不同時，可填執行檔的完整路徑。例如 Windows 網頁監控已有 `ll1` 別名，就填 SSH 連線 `ll1`，Agent 指令填：
+
+```text
+/home/nvidia/.local/bin/vital --agent --interval 2
+```
+
+Agent 會持續輸出每行一筆的 JSON 快照。網頁按主機分開記錄，顯示連線失敗原因，主機恢復後會重新連線。在「設定 → SSH 主機」可編輯或移除主機。
+
+### 從手機或另一台電腦開啟
+
+在監控主機執行 `vital --web`，用既有 SSH 連線轉送其 loopback 連接埠：
+
+```bash
+ssh -N -L 8765:127.0.0.1:8765 user@monitor-host
+```
+
+接著在連線裝置開啟 [http://127.0.0.1:8765](http://127.0.0.1:8765)。手機 SSH app 可建立本機連接埠 `8765` 到主機 `127.0.0.1:8765` 的轉送，使用瀏覽器期間保持連線。
 
 ## 取樣與匯出
 
@@ -161,12 +271,15 @@ vital --text
 vital --interval 1 --samples 5
 vital --json
 vital --json -i 1 -n 5 > samples.ndjson
+vital --agent --interval 2
+vital --record
+vital --web
 vital --help
 ```
 
 `--text`（也可用 `--once`）輸出一次資源摘要，不開啟互動介面。`--samples` 會加上每個核心的 user、system、iowait、idle 與忙碌百分比，可對應 `mpstat 1 5` 的連續觀察方式。啟動後會先等待一個取樣間隔，以取得 CPU 使用率與傳輸速率；最短間隔為 0.2 秒。
 
-`--json` 輸出完整快照，供腳本與 agent 讀取；搭配 `--samples` 時每行一筆（NDJSON），每次取樣後立即送出。取樣支援輸入與輸出重新導向；JSON 不會載入終端機介面，欄位名稱也不受介面語言影響。
+`--json` 輸出完整快照，供腳本與 agent 讀取；搭配 `--samples` 時每行一筆（NDJSON），每次取樣後立即送出。取樣支援輸入與輸出重新導向；JSON 不會載入終端機介面，欄位名稱也不受介面語言影響。`--agent` 會持續輸出同樣的 NDJSON 串流，供 SSH 監控或其他程式接收，直到程序結束。
 
 可用軟體資料模擬多張 GPU：
 
@@ -182,7 +295,7 @@ vital --json --demo-gpus 4 -i 1 -n 3
 - 容量使用 KiB、MiB、GiB 等二進位單位；磁碟依序顯示已用、剩餘、總計。
 - 記憶體條以不同顏色顯示一般已用、Shared、Cache 與空閒；頂端已用量包含 Shared 記憶體。Cache 合併 Buffers 與可回收核心快取（SReclaimable），並扣除已單獨顯示的 Shared，讓色塊加總等於實體 RAM。
 - 可用量（available）是作業系統估計可供新程序使用的 RAM，另行顯示。文字、硬體頁與 JSON 保留原始欄位；其中已用為 `total - available`，原始 cache 包含 Shared、Buffers 另列，因此與記憶體條的分類不同。Windows 不提供的記憶體欄位顯示 `—`，JSON 為 `null`。
-- CPU 與每張 GPU 的歷史圖固定為 0–100%，依取樣順序連續顯示，最多保留 90 筆。多張 GPU 各有獨立歷史；在 GPU 區塊或 GPU 頁捲動可查看所有卡片。
+- 終端主畫面的 CPU 與每張 GPU 即時趨勢固定為 0–100%，依取樣順序連續顯示，最多保留 90 筆。多張 GPU 各有獨立歷史；在 GPU 區塊或 GPU 頁捲動可查看所有卡片。
 - CPU、GPU 核心與顯存時脈用 MHz 表示，RAM 傳輸速率用 MT/s。讀不到 RAM 速率時，介面顯示 `—`，JSON 的 `memory.speeds_mts` 為空陣列。
 - 磁碟圖表顯示各裝置合計的讀寫速度。兩條趨勢以畫面上的最高讀值共用同一刻度，最多保留 90 筆取樣。
 - 程序 CPU 使用率以單一邏輯核心為 100%，多執行緒程序可超過 100%；整體 CPU 與各核心的忙碌百分比不含 idle、iowait。
@@ -192,7 +305,7 @@ vital --json --demo-gpus 4 -i 1 -n 3
 
 ## Linux 與 WSL2 效能量測
 
-以下使用未開 profiler 的 `benchmark.py` 量測 Vital，CPU 以單一邏輯核心為 100%。各平台皆使用真實 PTY、每秒更新與 160 × 44 終端機；每頁暖機 5 秒，Linux PC 與 Orin 量測 30 秒，WSL2 量測 20 秒。
+以下是加入持續歷史與網頁前的終端介面量測，使用未開 profiler 的 `benchmark.py`，CPU 以單一邏輯核心為 100%。各平台皆使用真實 PTY、每秒更新與 160 × 44 終端機；每頁暖機 5 秒，Linux PC 與 Orin 量測 30 秒，WSL2 量測 20 秒。
 
 | 平台 | 程序數 | 概覽 CPU | 程序頁 CPU | RSS |
 | --- | ---: | ---: | ---: | ---: |

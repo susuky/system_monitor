@@ -6,9 +6,11 @@ import argparse
 from datetime import datetime
 from functools import partial
 from io import TextIOWrapper
+import itertools
 import json
 import math
 import os
+import sqlite3
 import sys
 import time
 from typing import TYPE_CHECKING, Any
@@ -18,7 +20,7 @@ if TYPE_CHECKING:
 
 from . import __version__
 from .formatting import memory_speed, number, size
-from .settings import DEFAULT_LANGUAGE, LANGUAGES, SettingsError, load_language, save_language, translate_status
+from .settings import DEFAULT_LANGUAGE, LANGUAGES, SettingsError, SettingsWatcher, load_language, load_settings, save_language, translate_status
 
 
 def _text(language: str, zh: str, en: str) -> str:
@@ -91,7 +93,7 @@ def _parser(language: str = DEFAULT_LANGUAGE) -> argparse.ArgumentParser:
         "--version", action="version", version=f"vital {__version__}", help=t("顯示版本", "show version"),
     )
     parser.add_argument(
-        "-i", "--interval", type=partial(_interval, language=language), default=1.0,
+        "-i", "--interval", type=partial(_interval, language=language), default=None,
         metavar=t("秒", "SECONDS"),
         help=t("更新／取樣間隔（預設：1，最短：0.2）", "refresh/sample interval (default: 1, minimum: 0.2)"),
     )
@@ -103,6 +105,11 @@ def _parser(language: str = DEFAULT_LANGUAGE) -> argparse.ArgumentParser:
         )), metavar=t("次數", "COUNT"),
         help=t("連續取樣，包含每顆 CPU 核心的使用率", "take consecutive samples with per-core CPU usage"),
     )
+    mode.add_argument("--web", action="store_true", help=t("啟動網頁與多主機監控", "start web and multi-host monitoring"))
+    mode.add_argument("--agent", action="store_true", help=t("持續輸出 JSON 供遠端監控", "stream JSON for remote monitoring"))
+    mode.add_argument("--record", action="store_true", help=t("背景終端持續記錄歷史與警報", "record history and alerts without a dashboard"))
+    parser.add_argument("--host", help=t("網頁監聽位址（預設 127.0.0.1）", "web listen address (default: 127.0.0.1)"))
+    parser.add_argument("--port", type=int, help=t("網頁連接埠（預設 8765）", "web port (default: 8765)"))
     parser.add_argument(
         "--json", action="store_true",
         help=t("輸出 JSON；搭配 --samples 時每行一筆", "print JSON; one line per sample with --samples"),
@@ -235,17 +242,17 @@ def _sample(args: argparse.Namespace, language: str) -> int:
     from .collector import Collector
 
     collector = Collector(demo_gpus=args.demo_gpus)
-    if not args.json:
+    if not (args.json or args.agent):
         from rich.console import Console
 
         console = Console(highlight=False, markup=False)
     try:
         deadline = time.monotonic() + args.interval
         collector.sample()
-        for index in range(args.samples or 1):
+        for index in (itertools.count() if args.agent else range(args.samples or 1)):
             time.sleep(max(0, deadline - time.monotonic()))
             snapshot = collector.sample()
-            if args.json:
+            if args.json or args.agent:
                 print(json.dumps(snapshot, ensure_ascii=False, allow_nan=False), flush=True)
             else:
                 if index:
@@ -256,6 +263,52 @@ def _sample(args: argparse.Namespace, language: str) -> int:
         collector.close()
     return 0
 
+
+
+def _record(args: argparse.Namespace, settings: dict[str, Any]) -> int:
+    from .collector import Collector
+    from .history import MonitoringSession
+
+    collector = monitoring = None
+    try:
+        monitoring = MonitoringSession(settings=settings, path=settings.get("history_path"))
+        collector = Collector(demo_gpus=args.demo_gpus)
+        watcher = SettingsWatcher()
+        saved_interval = load_settings()["interval"]
+        settings_error = None
+        language = settings["language"]
+        label = (_text(language, "開始記錄：", "Recording: ") if settings["history_enabled"] else
+                 _text(language, "監控中（歷史記錄已停用）：", "Monitoring (history disabled): "))
+        print(label + str(monitoring.store.path), file=sys.stderr, flush=True)
+        while True:
+            started = time.monotonic()
+            try:
+                changed = watcher.poll()
+                if changed is not None:
+                    if changed["interval"] != saved_interval:
+                        args.interval = changed["interval"]
+                    saved_interval = changed["interval"]
+                    changed["interval"] = args.interval
+                    monitoring.configure(changed)
+                    settings = changed
+                    language = changed["language"]
+                settings_error = None
+            except SettingsError as error:
+                if settings_error != str(error):
+                    print(_text(language, "設定未套用：", "Settings not applied: ") + str(error),
+                          file=sys.stderr, flush=True)
+                    settings_error = str(error)
+            snapshot = collector.sample()
+            host_id = "demo:" + snapshot["hostname"] if args.demo_gpus else "local"
+            for event in monitoring.ingest(snapshot, host_id=host_id):
+                print(f"{event.get('status', '')}: {event.get('title', '')}", file=sys.stderr, flush=True)
+            time.sleep(max(0.05, args.interval - (time.monotonic() - started)))
+    finally:
+        if collector is not None:
+            collector.close()
+        if monitoring is not None:
+            monitoring.close()
+    return 0
 
 def main(argv: list[str] | None = None) -> int:
     if sys.platform == "win32":
@@ -278,19 +331,35 @@ def main(argv: list[str] | None = None) -> int:
         args = parser.parse_args(argv)
         if args.lang is not None:
             save_language(language)
+        settings = load_settings()
+        args.interval = settings["interval"] if args.interval is None else args.interval
+        settings["interval"] = args.interval
+        if args.port is not None and not 1 <= args.port <= 65535:
+            parser.error(_text(language, "連接埠必須介於 1 與 65535", "port must be between 1 and 65535"))
+        if (args.host is not None or args.port is not None) and not args.web:
+            parser.error(_text(language, "--host 與 --port 需搭配 --web", "--host and --port require --web"))
+        if args.json and (args.web or args.record):
+            parser.error(_text(language, "--json 無法搭配 --web 或 --record", "--json is not allowed with --web or --record"))
     except SettingsError as error:
         label = {
-            "read": _text(language, "無法讀取語言設定", "Cannot read language settings"),
-            "format": _text(language, "語言設定格式錯誤", "Invalid language settings"),
-            "write": _text(language, "無法儲存語言設定", "Cannot save language settings"),
+            "read": _text(language, "無法讀取設定", "Cannot read settings"),
+            "format": _text(language, "設定格式錯誤", "Invalid settings"),
+            "write": _text(language, "無法儲存設定", "Cannot save settings"),
         }[error.kind]
         separator = _text(language, "：", ": ")
         print(f"{label}{separator}{error.path}{separator}{error.detail}", file=sys.stderr)
         if error.kind == "format":
-            print(_text(language, "請用 --lang en 或 --lang zh-TW 重新設定。", "Use --lang en or --lang zh-TW to reset."), file=sys.stderr)
+            print(_text(language, "請修正設定檔；語言可用 --lang en 或 --lang zh-TW 設定。", "Correct the settings file; use --lang en or --lang zh-TW to set the language."), file=sys.stderr)
         return 2
     try:
-        if args.once or args.json or args.samples is not None:
+        if args.web:
+            from .web import run_server
+            run_server(host=args.host or "127.0.0.1", port=args.port or settings["web_port"],
+                       settings=settings, demo_gpus=args.demo_gpus)
+            return 0
+        if args.record:
+            return _record(args, settings)
+        if args.once or args.json or args.agent or args.samples is not None:
             return _sample(args, language)
         if not (sys.stdin.isatty() and sys.stdout.isatty()):
             parser.exit(2, _text(
@@ -300,7 +369,7 @@ def main(argv: list[str] | None = None) -> int:
         os.environ.setdefault("TEXTUAL_COLOR_SYSTEM", "truecolor")
         from .app import SystemMonitorApp
 
-        SystemMonitorApp(interval=args.interval, language=language, demo_gpus=args.demo_gpus).run()
+        SystemMonitorApp(interval=args.interval, language=language, demo_gpus=args.demo_gpus, settings=settings).run()
     except KeyboardInterrupt:
         return 130
     except BrokenPipeError:
@@ -308,4 +377,7 @@ def main(argv: list[str] | None = None) -> int:
         with open(os.devnull, "w") as null:
             os.dup2(null.fileno(), sys.stdout.fileno())
         return 0
+    except (OSError, sqlite3.Error) as error:
+        print(str(error), file=sys.stderr)
+        return 2
     return 0

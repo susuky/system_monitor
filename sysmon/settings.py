@@ -1,16 +1,35 @@
-"""儲存介面語言與翻譯取樣狀態。"""
+"""Persistent interface and monitoring settings."""
 
 from __future__ import annotations
 
+from copy import deepcopy
 import json
+import math
 import os
 from pathlib import Path
 import re
 import tempfile
+from typing import Any
 
 
 LANGUAGES = ("en", "zh-TW")
 DEFAULT_LANGUAGE = "zh-TW"
+DEFAULT_SETTINGS: dict[str, Any] = {
+    "language": DEFAULT_LANGUAGE,
+    "interval": 1.0,
+    "history_enabled": True,
+    "history_interval": 5.0,
+    "retention_days": 7,
+    "alerts_enabled": True,
+    "alert_duration": 30.0,
+    "gpu_idle_duration": 300.0,
+    "thresholds": {
+        "cpu": 95.0, "memory": 90.0, "gpu_memory": 95.0,
+        "gpu_temperature": 85.0, "disk": 90.0, "gpu_idle": 5.0,
+    },
+    "fleet": [],
+    "web_port": 8765,
+}
 
 
 class SettingsError(ValueError):
@@ -19,7 +38,7 @@ class SettingsError(ValueError):
         self.path = path
         self.detail = detail
         message = {"read": "Cannot read", "format": "Invalid", "write": "Cannot save"}[kind]
-        super().__init__(f"{message} language settings at {path}: {detail}")
+        super().__init__(f"{message} settings at {path}: {detail}")
 
 
 def _path() -> Path:
@@ -27,27 +46,40 @@ def _path() -> Path:
     return Path(directory) / "vital" / "config.json"
 
 
-def load_language() -> str:
+def default_history_path() -> Path:
+    directory = os.environ.get("XDG_DATA_HOME")
+    if not directory:
+        directory = (os.environ.get("LOCALAPPDATA") if os.name == "nt" else None)
+    return Path(directory or Path.home() / ".local" / "share") / "vital" / "history.sqlite3"
+
+
+def _read_data() -> tuple[dict[str, Any], Path, bool]:
     path = _path()
-    # Keep the language chosen before the sysmon → vital rename.
     if not path.exists():
         path = path.parent.parent / "sysmon" / "config.json"
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return DEFAULT_LANGUAGE
+        return {}, path, False
     except (json.JSONDecodeError, UnicodeDecodeError) as error:
         raise SettingsError("format", path, str(error)) from error
     except OSError as error:
         raise SettingsError("read", path, str(error)) from error
-    if not isinstance(data, dict) or data.get("language") not in LANGUAGES:
+    if not isinstance(data, dict):
+        raise SettingsError("format", path, "Expected a JSON object")
+    return data, path, True
+
+
+def load_language() -> str:
+    data, path, exists = _read_data()
+    if not exists:
+        return DEFAULT_LANGUAGE
+    if data.get("language") not in LANGUAGES:
         raise SettingsError("format", path, 'Expected {"language": "en"} or {"language": "zh-TW"}')
     return data["language"]
 
 
-def save_language(language: str) -> None:
-    if language not in LANGUAGES:
-        raise ValueError(f"Unsupported language: {language}")
+def _write_data(data: dict[str, Any]) -> None:
     path = _path()
     temporary = None
     try:
@@ -56,7 +88,7 @@ def save_language(language: str) -> None:
             mode="w", encoding="utf-8", dir=path.parent, prefix=".config-", suffix=".tmp", delete=False,
         ) as stream:
             temporary = Path(stream.name)
-            json.dump({"language": language}, stream)
+            json.dump(data, stream, ensure_ascii=False, allow_nan=False, indent=2)
             stream.write("\n")
         os.replace(temporary, path)
     except OSError as error:
@@ -64,6 +96,137 @@ def save_language(language: str) -> None:
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
+
+
+def save_language(language: str) -> None:
+    if language not in LANGUAGES:
+        raise ValueError(f"Unsupported language: {language}")
+    try:
+        data, _, _ = _read_data()
+    except SettingsError as error:
+        # An explicit --lang also repairs unreadable JSON, as the CLI has always allowed.
+        if error.kind == "read":
+            raise SettingsError("write", _path(), error.detail) from error
+        data = {}
+    data["language"] = language
+    _write_data(data)
+
+
+def validate_settings(values: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(values, dict):
+        raise ValueError("Expected settings object")
+    result = deepcopy(DEFAULT_SETTINGS)
+    result.update(deepcopy(values))
+    if result["language"] not in LANGUAGES:
+        raise ValueError("Unsupported language")
+    for key in ("history_enabled", "alerts_enabled"):
+        if not isinstance(result[key], bool):
+            raise ValueError(f"{key} must be true or false")
+    ranges = {
+        "interval": (0.2, 3600), "history_interval": (0.2, 3600),
+        "retention_days": (1, 365), "alert_duration": (0, 86400),
+        "gpu_idle_duration": (0, 86400), "web_port": (1, 65535),
+    }
+    for key, (minimum, maximum) in ranges.items():
+        value = result[key]
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            raise ValueError(f"{key} must be a finite number")
+        if not minimum <= value <= maximum:
+            raise ValueError(f"{key} must be between {minimum:g} and {maximum:g}")
+        if key in ("retention_days", "web_port"):
+            if value != int(value):
+                raise ValueError(f"{key} must be an integer")
+            result[key] = int(value)
+    supplied = result.get("thresholds")
+    if not isinstance(supplied, dict):
+        raise ValueError("thresholds must be an object")
+    thresholds = deepcopy(DEFAULT_SETTINGS["thresholds"])
+    thresholds.update(supplied)
+    for key, value in thresholds.items():
+        if key not in DEFAULT_SETTINGS["thresholds"]:
+            raise ValueError(f"Unknown alert threshold: {key}")
+        if value is None:
+            continue
+        maximum = 150 if key == "gpu_temperature" else 100
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            raise ValueError(f"{key} threshold must be a finite number or null")
+        if not 0 <= value <= maximum:
+            raise ValueError(f"{key} threshold must be between 0 and {maximum}")
+    result["thresholds"] = thresholds
+    fleet = result["fleet"]
+    if not isinstance(fleet, list):
+        raise ValueError("fleet must be a list")
+    seen = {"local"}
+    for host in fleet:
+        if not isinstance(host, dict):
+            raise ValueError("Each host must be an object")
+        identifier = host.get("id", "")
+        if not isinstance(identifier, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", identifier):
+            raise ValueError("Host id must contain letters, numbers, dots, dashes or underscores")
+        if identifier in seen:
+            raise ValueError(f"Duplicate or reserved host id: {identifier}")
+        seen.add(identifier)
+        for key in ("name", "target", "command"):
+            value = host.get(key, "")
+            if not isinstance(value, str) or not value.strip() or any(ord(char) < 32 for char in value):
+                raise ValueError(f"Host {identifier}: {key} is required")
+        if host["target"].startswith("-"):
+            raise ValueError("SSH target cannot begin with '-'")
+    return result
+
+
+def load_settings() -> dict[str, Any]:
+    data, path, exists = _read_data()
+    if exists and data.get("language") not in LANGUAGES:
+        raise SettingsError("format", path, "A supported language is required")
+    try:
+        return validate_settings(data)
+    except ValueError as error:
+        raise SettingsError("format", path, str(error)) from error
+
+
+def save_settings(changes: dict[str, Any]) -> dict[str, Any]:
+    data, _, _ = _read_data()
+    if not isinstance(changes, dict):
+        raise ValueError("Expected settings object")
+    if "thresholds" in changes and isinstance(changes["thresholds"], dict):
+        existing_thresholds = data.get("thresholds", {})
+        merged = dict(existing_thresholds) if isinstance(existing_thresholds, dict) else {}
+        merged.update(changes["thresholds"])
+        changes = {**changes, "thresholds": merged}
+    data.update(changes)
+    values = validate_settings(data)
+    _write_data(values)
+    return values
+
+
+class SettingsWatcher:
+    """Reload settings only after the file changes; explicit startup options stay intact."""
+
+    def __init__(self) -> None:
+        self._source, self._modified_at, self._size, self._inode = self._file_state()
+
+    @staticmethod
+    def _file_state() -> tuple[Path, int | None, int | None, int | None]:
+        path = _path()
+        if not path.exists():
+            path = path.parent.parent / "sysmon" / "config.json"
+        try:
+            stat = path.stat()
+            return path, stat.st_mtime_ns, stat.st_size, stat.st_ino
+        except FileNotFoundError:
+            return path, None, None, None
+        except OSError as error:
+            raise SettingsError("read", path, str(error)) from error
+
+    def poll(self) -> dict[str, Any] | None:
+        source, modified_at, size, inode = self._file_state()
+        if (source == self._source and modified_at == self._modified_at
+                and size == self._size and inode == self._inode):
+            return None
+        settings = load_settings()
+        self._source, self._modified_at, self._size, self._inode = source, modified_at, size, inode
+        return settings
 
 
 _STATUS_EN = {

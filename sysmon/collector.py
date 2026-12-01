@@ -406,7 +406,7 @@ class Collector:
                     continue
                 pid = int(entry.name)
                 row = {"pid": pid, "name": "", "user": "", "status": "",
-                       "cpu": None, "memory": None, "threads": None, "command": ""}
+                       "cpu": None, "memory": None, "threads": None, "command": "", "create_time": None, "ppid": None}
                 try:
                     # A proc directory FD stays bound to this process even if
                     # its PID is reused while reading the remaining files.
@@ -434,7 +434,9 @@ class Collector:
                     row["name"] = os.fsdecode(stat[stat.find(b"(") + 1:end])
                     row["status"] = PROCESS_STATES.get(os.fsdecode(fields[0]), "?")
                     row["threads"] = int(fields[17])
+                    row["ppid"] = int(fields[1])
                     identity = (pid, int(fields[19]))
+                    row["create_time"] = self._boot_time + identity[1] / self._clock_ticks
                     cpu_time = (int(fields[11]) + int(fields[12])) / self._clock_ticks
                     previous = self._previous_processes.get(identity)
                     if previous is not None and stamp > previous[0]:

@@ -42,6 +42,7 @@ class CollectorTests(unittest.TestCase):
             processes = {row["pid"]: row for row in second["processes"]}
             self.assertGreater(processes[child.pid]["cpu"], 0)
             self.assertGreater(processes[child.pid]["memory"], 0)
+            self.assertEqual(processes[child.pid]["ppid"], os.getpid())
             memory = second["memory"]
             self.assertEqual(memory["used"] + memory["available"], memory["total"])
             if sys.platform == "win32":
@@ -303,12 +304,13 @@ class CollectorTests(unittest.TestCase):
     @linux_only
     def test_proc_fields_refresh_and_pid_reuse_with_nonstandard_clock(self):
         collector = Collector.__new__(Collector)
+        collector._boot_time = 1000
         collector._previous_processes = {}
         collector._clock_ticks = 250
 
         def write_process(directory, name, start, ticks, uid, command):
             fields = ["0"] * 22
-            fields[0], fields[11], fields[12] = "S", str(ticks), "125"
+            fields[0], fields[1], fields[11], fields[12] = "S", "9", str(ticks), "125"
             fields[17], fields[19], fields[21] = "3", str(start), "8"
             (directory / "stat").write_bytes(f"17 ({name}) {' '.join(fields)}\n".encode())
             groups = "1000 " * 4000
@@ -329,6 +331,8 @@ class CollectorTests(unittest.TestCase):
                 self.assertEqual(first["name"], name)
                 self.assertEqual(first["memory"], 1024 * 1024)
                 self.assertEqual(first["threads"], 3)
+                self.assertEqual(first["ppid"], 9)
+                self.assertEqual(first["create_time"], 1004)
                 self.assertEqual(first["command"], "/usr/bin/example " + "x" * 100_000)
                 self.assertIsNone(first["cpu"])
                 write_process(directory, "long-process-na", 1000, 375, 12346, b"/usr/bin/long-process-name\0--changed\0")
@@ -345,6 +349,7 @@ class CollectorTests(unittest.TestCase):
     @linux_only
     def test_kernel_threads_skip_empty_cmdline_but_keep_user_and_cpu(self):
         collector = Collector.__new__(Collector)
+        collector._boot_time = 1000
         collector._previous_processes = {}
         collector._clock_ticks = 100
         with tempfile.TemporaryDirectory(prefix="vital-kthread-") as temporary:
@@ -376,6 +381,7 @@ class CollectorTests(unittest.TestCase):
         from sysmon.collector import _read_process_file
 
         collector = Collector.__new__(Collector)
+        collector._boot_time = 1000
         collector._previous_processes = {}
         collector._clock_ticks = 100
         with tempfile.TemporaryDirectory(prefix="vital-proc-") as temporary:

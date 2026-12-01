@@ -3,6 +3,8 @@
 import asyncio
 from copy import deepcopy
 import os
+import subprocess
+import sys
 import time
 import tempfile
 import unittest
@@ -15,7 +17,7 @@ from rich.cells import cell_len
 from textual import events
 from textual.widgets import Checkbox, ContentSwitcher, DataTable, Input, Tab
 
-from sysmon.app import CYAN, CommandScreen, SystemMonitorApp, memory_meter, memory_segments, metric
+from sysmon.app import CYAN, CommandScreen, KillScreen, SystemMonitorApp, memory_meter, memory_segments, metric
 from sysmon.gpu_demo import sample_gpus
 from sysmon.settings import load_language
 from scripts.capture_demo import DemoApp, demo_snapshot
@@ -72,6 +74,141 @@ class ResourceRenderingTests(unittest.TestCase):
 
 
 class AppTests(unittest.IsolatedAsyncioTestCase):
+    async def test_overview_selection_follows_pid_when_live_rank_changes(self):
+        app = DemoApp(language="en")
+        async with app.run_test(size=(160, 44)) as pilot:
+            data = demo_snapshot()
+            for process in data["processes"]:
+                process["create_time"] = 100.0
+            app.accept_snapshot(data)
+            await pilot.pause()
+            table = app.query_one("#overview-processes", DataTable)
+            table.focus()
+            previous_first = str(table.get_row_at(0)[0])
+            reranked = deepcopy(data)
+            reranked["timestamp"] += 0.5
+            reranked["processes"][1]["cpu"] = 200000
+            app.accept_snapshot(reranked)
+            await pilot.pause()
+            self.assertNotEqual(str(table.get_row_at(0)[0]), previous_first)
+            self.assertEqual(table.cursor_row, 0)
+            table.move_cursor(row=1)
+            selected = str(table.get_row_at(table.cursor_row)[0])
+            updated = deepcopy(data)
+            updated["timestamp"] += 1
+            next(p for p in updated["processes"] if str(p["pid"]) == selected)["cpu"] = 100000
+            app.accept_snapshot(updated)
+            await pilot.pause()
+            self.assertEqual(str(table.get_row_at(table.cursor_row)[0]), selected)
+            await pilot.press("enter")
+            self.assertIn(f"PID {selected}", app.screen.command_title)
+            await pilot.press("k")
+            self.assertIsInstance(app.screen, KillScreen)
+            self.assertIn(f"PID {selected}", app.screen.query_one("#kill-target").content.plain)
+            await pilot.press("escape", "escape")
+
+    async def test_escape_on_non_process_page_keeps_visible_focus(self):
+        app = DemoApp(language="en")
+        async with app.run_test(size=(160, 44)) as pilot:
+            app.accept_snapshot(demo_snapshot())
+            await pilot.pause()
+            for key, identifier in (("2", "cpu-detail-table"), ("4", "gpu-processes"),
+                                    ("5", "storage"), ("6", "hardware")):
+                await pilot.press(key)
+                self.assertEqual(app.focused.id, identifier)
+                await pilot.press("escape")
+                self.assertEqual(app.focused.id, identifier)
+            await pilot.press("/")
+            self.assertEqual(app.focused.id, "search")
+
+    async def test_phone_width_keeps_resource_summary_search_and_navigation_usable(self):
+        for language in ("en", "zh-TW"):
+            with self.subTest(language=language):
+                app = DemoApp(language=language)
+                async with app.run_test(size=(160, 44)) as pilot:
+                    app.accept_snapshot(demo_snapshot())
+                    await pilot.pause()
+                    await pilot.resize_terminal(40, 24)
+                    await pilot.pause()
+                    quick = app.query_one("#quick-stats")
+                    self.assertTrue(quick.display)
+                    for label in ("CPU", "RAM", "GPU", "VRAM", "Swap"):
+                        self.assertIn(label, quick.content.plain)
+                    self.assertLessEqual(app.query_one("#tab-hardware").region.right, 40)
+                    await pilot.press("3")
+                    field = app.query_one("#search", Input)
+                    self.assertGreaterEqual(field.region.width, 20)
+                    table = app.query_one("#process-table", DataTable)
+                    self.assertEqual([c.key.value for c in table.ordered_columns[:4]], ["pid", "cpu", "memory", "name"])
+                    await pilot.press("/")
+                    field.value = "no-matching-process"
+                    await pilot.pause()
+                    self.assertEqual(table.row_count, 0)
+                    self.assertIn(app.t("找不到符合條件的程序", "No matching processes"),
+                                  app.query_one("#process-command").content.plain)
+                    await pilot.press("escape")
+                    self.assertGreater(table.row_count, 0)
+                    self.assertEqual(str(table.get_row_at(0)[2]), "12.0GiB")
+                    await pilot.press("4")
+                    gpu = app.query_one("#gpu-processes", DataTable)
+                    self.assertEqual([c.key.value for c in gpu.ordered_columns[:4]], ["pid", "gpu", "memory", "name"])
+                    self.assertIn("16.0GiB", [str(cell) for cell in gpu.get_column("memory")])
+                    self.assertIn("VRAM", app.query_one("#gpu-detail").content.plain)
+                    await pilot.press("1", "/")
+                    await pilot.pause()
+                    self.assertEqual(app.focused.id, "overview-search")
+                    self.assertGreaterEqual(app.query_one("#overview-search").region.y, 5)
+                    self.assertLess(app.query_one("#overview-search").region.bottom, 24)
+                    await pilot.press("escape")
+                    await pilot.resize_terminal(160, 44)
+                    await pilot.pause()
+                    self.assertFalse(quick.display)
+                    self.assertEqual(str(app.query_one("#tab-hardware").label), app.t("6 硬體", "6 Hardware"))
+
+    async def test_kill_selected_process_can_cancel_and_then_end_the_real_pid(self):
+        marker = f"vital-kill-test-{uuid.uuid4()}"
+        child = subprocess.Popen([sys._base_executable, "-c", "import time; time.sleep(40)", marker])
+        try:
+            app = SystemMonitorApp(interval=0.3, language="en")
+            async with app.run_test(size=(80, 24)) as pilot:
+                await pilot.press("3", "/")
+                app.query_one("#search", Input).value = marker
+                table = app.query_one("#process-table", DataTable)
+                deadline = time.monotonic() + 10
+                while table.row_count != 1 or str(table.get_row_at(0)[0]) != str(child.pid):
+                    self.assertLess(time.monotonic(), deadline, "Test process did not appear")
+                    await pilot.pause(0.1)
+                table.focus()
+                await pilot.press("k")
+                self.assertIsInstance(app.screen, KillScreen)
+                self.assertIn(f"PID {child.pid}", app.screen.query_one("#kill-target").content.plain)
+                self.assertEqual(app.focused.id, "kill-cancel")
+                await pilot.press("enter")
+                self.assertIs(app.focused, table)
+                self.assertIsNone(child.poll())
+
+                await pilot.press("enter", "k")
+                self.assertIsInstance(app.screen, KillScreen)
+                self.assertTrue(await pilot.click("#kill-confirm"))
+                self.assertNotEqual(await asyncio.to_thread(child.wait, 5), 0)
+                deadline = time.monotonic() + 5
+                while table.row_count:
+                    self.assertLess(time.monotonic(), deadline, "Ended process remained in the table")
+                    await pilot.pause(0.1)
+                self.assertIs(app.focused, table)
+        finally:
+            if child.poll() is None:
+                child.kill()
+            child.wait(timeout=5)
+
+    def test_kill_refuses_a_pid_whose_start_time_changed(self):
+        app = SystemMonitorApp(language="en")
+        with patch("sysmon.app.psutil.Process") as process, patch.object(app, "notify") as notify:
+            process.return_value.create_time.return_value = 200
+            app.finish_kill(123, 100, True)
+            process.return_value.kill.assert_not_called()
+            notify.assert_called_once_with("PID 123 is no longer available", severity="warning")
+
     async def test_network_processes_fit_summary_and_compact_storage(self):
         app = DemoApp(language="en")
         async with app.run_test(size=(160, 44)) as pilot:

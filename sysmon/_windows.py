@@ -291,8 +291,9 @@ def processes(previous):
                 cpu = max(0.0, (cpu_time - old[1]) / (stamp - old[0]) * 100)
             current[identity] = stamp, cpu_time
             rows.append({
-                "pid": pid, "name": name, "user": user, "status": status, "cpu": cpu,
+                "pid": pid, "ppid": entry.parent_pid, "name": name, "user": user, "status": status, "cpu": cpu,
                 "memory": entry.working_set, "threads": entry.threads, "command": command,
+                "create_time": (entry.created - _UNIX_EPOCH) / _TICKS_PER_SECOND,
             })
         if not entry.next_entry:
             return rows, current

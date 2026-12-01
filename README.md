@@ -4,7 +4,7 @@
 
 **English** | [繁體中文](README.zh-TW.md)
 
-A terminal system monitor for CPU, NVIDIA GPU, memory, processes, disks, and network traffic on Linux and Windows. It refreshes every second by default, supports English and Traditional Chinese, and exports text or JSON.
+A Linux and Windows system monitor with a terminal interface and a responsive web dashboard. Track CPU, NVIDIA GPU, memory, processes, disks, and network traffic; investigate historical peaks, resource alerts, and multiple SSH hosts. Vital refreshes every second by default and supports English and Traditional Chinese.
 
 ## Interface
 
@@ -36,7 +36,7 @@ Screenshots use sample data.
 | Disk / Network | Disk read and write charts, per-device I/O and IOPS, filesystem capacity, and network traffic by process and interface |
 | Hardware | CPU model, CPU caches, OS version, RAM transfer rate, memory usage, cache, and swap |
 
-Wide terminals display core load in multiple columns. Narrow terminals use a scrollable vertical layout. The top summaries are hidden below 32 rows; memory details remain available in the Hardware tab.
+Wide terminals display core load in multiple columns. Narrow terminals use a scrollable vertical layout. Short terminals (below 32 rows) and phone-sized terminals (below 60 columns) show a compact CPU, RAM, GPU, VRAM and swap summary. On phone-sized terminals, the process and GPU tables put the PID, utilization, memory and name first. The selected process stays selected by PID while it remains in the displayed list, even when live rankings change.
 
 Click a network process in the overview to see its command. Press `5` for the receive and send rates of each process, ranked by combined rate. Click a row or press Enter to open its full command.
 
@@ -98,6 +98,21 @@ When PowerShell allows local scripts, `.\vital.ps1` also launches Vital and forw
 .\vital.ps1 --json | ConvertFrom-Json
 ```
 
+### Deploy Windows from the same repository
+
+Keep Linux and Windows changes in this checkout. Run the deployment script on native Windows; it retrieves the current source through the existing SSH connection, runs the native Windows tests, builds the standalone executable, updates the desktop copy, and launches it.
+
+For an existing `ll1` SSH alias, use PowerShell:
+
+```powershell
+scp ll1:/home/nvidia/ping/system_monitor/scripts/deploy_windows.py .\deploy_windows.py
+python .\deploy_windows.py --host ll1 --source /home/nvidia/ping/system_monitor --destination "$env:LOCALAPPDATA\VitalBuild"
+```
+
+Use `--ssh "C:\Program Files\Git\usr\bin\ssh.exe"` for Git for Windows SSH, or `--ssh-config "C:\path\to\config"` for a specific SSH configuration. `--prepare-only` synchronizes source and installs build dependencies. `--no-launch` installs the desktop executable without opening it.
+
+The destination is a build directory: its `source/` directory is replaced on each deployment, while the Python environment is retained. Source changes, including uncommitted changes and new files allowed by `.gitignore`, come from the repository on the SSH host. The finished executable is also copied back to that repository's `dist/vital.exe`.
+
 ### CPU temperature on Windows
 
 HWiNFO is optional and supplies the live CPU package temperature on Windows. Run HWiNFO in **Sensors-only** mode. In **Configure Sensors → HWiNFO Gadget**, enable **Enable reporting to Gadget**. Select **CPU Package** under the Intel CPU's DTS group or **CPU (Tctl/Tdie)** on AMD, then check **Report value in Gadget** for that sensor. [HWiNFO Gadget setup](https://docs.rainmeter.net/tips/hwinfo/)
@@ -136,9 +151,17 @@ Click a column heading to sort. Click it again to reverse the order, and a third
 | Key | Action |
 | --- | --- |
 | `1`–`6` | Switch tabs |
-| `Space` | Pause or resume display updates |
+| `Space` | Pause or resume display updates; recording continues |
+| `F2` | Open Tools |
+| `h` | Open history |
+| `a` | Open alert events |
+| `s` | Open settings |
+| `d` | Inspect and control the selected process |
+| `t` | Switch between process tree and flat list |
+| `w` | Open the web dashboard and SSH hosts |
+| `?` | Show keyboard shortcuts |
 | `/` | Search processes |
-| `Esc` | Close the full-command window, or clear the search and return to the table |
+| `Esc` | Close the current dialog, or clear the search and return to the table |
 | `c` / `m` | Sort processes by CPU / memory |
 | `b` | Sort cores by ID or usage |
 | `l` | Switch between English and Traditional Chinese and save the choice |
@@ -146,12 +169,99 @@ Click a column heading to sort. Click it again to reverse the order, and a third
 | `←` / `→` | Scroll the table horizontally; the PID stays visible |
 | `Home` / `End` | Jump to the beginning / end of the table's columns |
 | `Enter` | Open the selected process's full command |
+| `k` | Force-end the selected process in Overview or Processes after confirmation |
 | `Ctrl+C` | Copy selected text in the full-command window; quit elsewhere |
 | `q` or right-click | Quit from the main screen |
 
 Use the `>1%` checkbox in Overview or CPU to show only busy cores. Overview lists the top 100 processes. The Processes tab lists all matching processes, and the GPU tab lists compute and graphics processes.
 
-The full-command window wraps long commands. Drag to select text and use arrow keys, `PageUp` / `PageDown`, or `Home` / `End` to scroll. Right-click a blank area to close it. Clicking a PID or process name in Overview's GPU panel also opens its full command.
+The full-command window wraps long commands. Drag to select text and use arrow keys, `PageUp` / `PageDown`, or `Home` / `End` to scroll. Right-click a blank area to close it. Clicking a PID or process name in Overview's GPU panel also opens its full command. The full-command window opened from the Overview or Processes list also has a clickable **Kill** action.
+
+## Process Investigation
+
+Select a process and press `d` to inspect its executable, working directory, parent, elapsed time, priority, memory, threads, open files, network connections, and GPU allocation. **Refresh** reads the current details again.
+
+The dialog provides **Suspend**, **Resume**, **Terminate**, **Kill**, and **Low / Normal / High** priority. Confirm the displayed PID and command before an operation. Vital checks the process creation time again when applying the action, so an exited process's reused PID is rejected. The dialog reports permission failures and processes that have already exited.
+
+Linux priorities map to nice values 10, 0, and −5; raising priority requires the corresponding OS permission. Windows uses Below Normal, Normal, and High priority classes.
+
+Press `t` in Overview or Processes to switch between the flat list and process tree. `CPU Σ%` and `RAM Σ` include that process and all descendants. Each row represents its own subtree; RAM is summed RSS, including shared pages counted in multiple processes. Searching the tree keeps ancestor rows visible so the matching process stays in context.
+
+## History and Alerts
+
+History recording is enabled by default, with one sample every **5 seconds** and **7 days** of retention. Open **Settings** with `s` to change the refresh interval, recording interval, retention, or alert rules. These saved changes are picked up by running terminal, web, and `--record` collectors. Leave an individual threshold blank to disable that rule.
+
+Press `h` to choose a host, time range, and metric. Select a row to inspect the process snapshot at that metric's peak. The web dashboard also lets you click the chart or move the timeline, then choose **Back to live** to resume current readings.
+
+Recorded snapshots retain the top eight CPU consumers, the top eight RAM consumers, and GPU processes, with overlapping entries combined. The original process count is also retained. With recording enabled, alerts save additional snapshots when they open, reach a new peak, or recover, so the event's recorded time points to the relevant values and processes.
+
+Timeline data groups samples into intervals. The charts show interval maxima; the JSON history API returns both averages and maxima. Fields such as `cpu_max_at` and `memory_max_at` identify the original sample time of each peak. **Export CSV** downloads the selected host and time range with averages, maxima, and sample counts.
+
+Press `a` for active or past events. An event records its host, resource, threshold, peak, and associated processes. **Acknowledge** marks it as read; a later recovery updates the same event. Repeated high readings belong to one incident, and a new incident after recovery starts unread.
+
+| Rule | Default |
+| --- | --- |
+| CPU utilization | At least 95% for 30 seconds |
+| RAM usage | At least 90% for 30 seconds |
+| GPU memory usage | At least 95% for 30 seconds |
+| GPU temperature | At least 85°C for 30 seconds |
+| Disk usage | At least 90% for 30 seconds |
+| GPU idle with allocated memory | At most 5% utilization for 300 seconds, with at least 1 GiB allocated by compute processes |
+| SSH host offline | Recorded when the connection fails; recovered after fresh data arrives |
+
+To keep recording while you close the interactive terminal view, run a separate recorder:
+
+```bash
+vital --record
+```
+
+Leave that process running in its terminal or persistent session. It follows the saved recording and alert settings. `Space` pauses only the interactive display; collection, history, and alerts continue.
+
+| Data | Location |
+| --- | --- |
+| Settings, Linux and Windows | `$XDG_CONFIG_HOME/vital/config.json`, or `~/.config/vital/config.json` |
+| History, Linux | `$XDG_DATA_HOME/vital/history.sqlite3`, or `~/.local/share/vital/history.sqlite3` |
+| History, Windows | `%LOCALAPPDATA%\vital\history.sqlite3`; `XDG_DATA_HOME` takes precedence when set |
+
+History and events are stored on the machine running the recorder or web dashboard. The SSH `--agent` stream supplies live samples to that dashboard. Simulated GPU sessions use a separate `demo:` host in history.
+
+## Web Dashboard, Multiple Hosts, and Phones
+
+Press `w` to start or open the background dashboard. Its collector continues after the terminal interface closes. To run the web server directly:
+
+```bash
+vital --web
+```
+
+Open [http://127.0.0.1:8765](http://127.0.0.1:8765). Desktop and phone layouts provide host switching, resource charts, process search, history replay, events, settings, and CSV export. `--port` changes the port.
+
+### Add an SSH Host
+
+Install Vital on the remote host and use an SSH connection that already works without an interactive password prompt. In the dashboard, choose **Hosts → +** or **Settings → SSH hosts → Add host**.
+
+| Field | Example |
+| --- | --- |
+| Name | GPU workstation |
+| SSH target | `user@gpu-server`, or an existing SSH alias |
+| Agent command | `vital --agent --interval 2` |
+
+An absolute executable path works when the remote SSH shell has a different `PATH`. For example, a Windows dashboard with the existing `ll1` alias can use target `ll1` and command:
+
+```text
+/home/nvidia/.local/bin/vital --agent --interval 2
+```
+
+The agent continuously emits one JSON snapshot per line. The dashboard records each host separately, shows connection failures, and reconnects when the host returns. Edit or remove hosts in **Settings → SSH hosts**.
+
+### Open the Dashboard from a Phone or Another Computer
+
+Run `vital --web` on the monitoring host and forward its loopback port through your existing SSH connection:
+
+```bash
+ssh -N -L 8765:127.0.0.1:8765 user@monitor-host
+```
+
+Then open [http://127.0.0.1:8765](http://127.0.0.1:8765) on the connecting device. In a phone SSH client, configure a local forward from port `8765` to `127.0.0.1:8765` on the host and keep the connection active while using the browser.
 
 ## Sampling and Export
 
@@ -161,12 +271,15 @@ vital --text
 vital --interval 1 --samples 5
 vital --json
 vital --json -i 1 -n 5 > samples.ndjson
+vital --agent --interval 2
+vital --record
+vital --web
 vital --help
 ```
 
 `--text` (also `--once`) prints one resource summary without opening the interactive interface. `--samples` includes per-core user, system, iowait, idle, and busy percentages, similar to `mpstat 1 5`. Vital waits one sampling interval at startup to calculate CPU usage and transfer rates. The minimum interval is 0.2 seconds.
 
-`--json` exports a complete snapshot for scripts and agents. With `--samples`, it writes one JSON object per line (NDJSON), flushing each sample as it arrives. Sampling supports redirected input and output; JSON runs without loading the terminal UI. JSON field names are independent of the interface language.
+`--json` exports a complete snapshot for scripts and agents. With `--samples`, it writes one JSON object per line (NDJSON), flushing each sample as it arrives. Sampling supports redirected input and output; JSON runs without loading the terminal UI. JSON field names are independent of the interface language. `--agent` runs the same NDJSON stream continuously until stopped, for SSH monitoring or another consumer.
 
 To view several GPUs using software-generated readings:
 
@@ -182,7 +295,7 @@ vital --json --demo-gpus 4 -i 1 -n 3
 - Sizes use binary units: KiB, MiB, and GiB. Disks list used, free, and total space, in that order.
 - The memory bar separates ordinary used RAM, shared RAM, cache, and free RAM. The used total above it includes shared RAM. Cache combines buffers and reclaimable kernel cache (`SReclaimable`), with shared RAM deducted so the segments add up to total RAM.
 - Available RAM is the operating system's estimate of memory usable by new processes, shown separately. Text output, the Hardware tab, and JSON retain raw fields: used is `total - available`, raw cache includes shared RAM, and buffers are separate. These raw categories differ from the bar's segments. Unsupported memory fields on Windows appear as `—`, or `null` in JSON.
-- CPU and per-GPU history charts use a fixed 0–100% scale, showing up to 90 consecutive samples. Each GPU has its own history; scroll the GPU panel or GPU tab to see every card.
+- The terminal’s live CPU and per-GPU charts use a fixed 0–100% scale, showing up to 90 consecutive samples. Each GPU has its own history; scroll the GPU panel or GPU tab to see every card.
 - CPU, GPU core, and VRAM clocks use MHz. RAM transfer rates use MT/s. An unavailable RAM rate appears as `—`, with an empty `memory.speeds_mts` array in JSON.
 - Disk read and write charts show total throughput across devices. The two traces share a scale based on the peak in the visible samples. Vital keeps up to 90 samples.
 - Process CPU usage treats one logical core as 100%, so multithreaded processes can exceed 100%. Overall and per-core busy percentages exclude idle and iowait.
@@ -192,7 +305,7 @@ vital --json --demo-gpus 4 -i 1 -n 3
 
 ## Profiling on Linux and WSL2
 
-These measurements use `benchmark.py` without a profiler, with one logical core equal to 100% CPU. All platforms used a real PTY, a one-second refresh interval, and a 160 × 44 terminal. Each tab had a five-second warmup, followed by 30 seconds of measurement on Linux PC and Orin, or 20 seconds on WSL2.
+These terminal measurements were captured before persistent history and the web dashboard were added. They use `benchmark.py` without a profiler, with one logical core equal to 100% CPU. All platforms used a real PTY, a one-second refresh interval, and a 160 × 44 terminal. Each tab had a five-second warmup, followed by 30 seconds of measurement on Linux PC and Orin, or 20 seconds on WSL2.
 
 | Platform | Processes | Overview CPU | Processes tab CPU | RSS |
 | --- | ---: | ---: | ---: | ---: |

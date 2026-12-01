@@ -120,6 +120,94 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(repaired.returncode, 0, repaired.stderr)
         self.assertEqual(load_language(), "en")
 
+    def test_monitoring_settings_preserve_language_and_unknown_preferences(self):
+        from sysmon.settings import load_settings, save_settings
+        values = save_settings({"interval": 2.5, "retention_days": 30, "custom_theme": "dark",
+                                "thresholds": {"memory": 92}})
+        self.assertEqual(values["thresholds"]["cpu"], 95)
+        self.assertEqual(values["thresholds"]["memory"], 92)
+        save_language("en")
+        resumed = load_settings()
+        self.assertEqual(resumed["language"], "en")
+        self.assertEqual(resumed["interval"], 2.5)
+        self.assertEqual(resumed["retention_days"], 30)
+        self.assertEqual(resumed["custom_theme"], "dark")
+        save_settings({"thresholds": {"cpu": 98}})
+        self.assertEqual(load_settings()["thresholds"]["memory"], 92)
+
+    def test_invalid_monitoring_changes_leave_saved_settings_unchanged(self):
+        from sysmon.settings import load_settings, save_settings
+        saved = save_settings({"interval": 2})
+        for changes in ({"interval": float("nan")}, {"retention_days": 0},
+                        {"thresholds": {"memory": 120}}, {"history_enabled": "yes"},
+                        {"fleet": [{"id": "local", "name": "Local", "target": "x", "command": "vital --agent"}]}):
+            with self.assertRaises(ValueError):
+                save_settings(changes)
+            self.assertEqual(load_settings(), saved)
+
+    def test_history_path_uses_data_location_and_defaults_are_independent(self):
+        from sysmon.settings import DEFAULT_SETTINGS, default_history_path, load_settings
+        with patch.dict(os.environ, {"XDG_DATA_HOME": self.directory.name}):
+            self.assertEqual(default_history_path(), Path(self.directory.name) / "vital" / "history.sqlite3")
+        first = load_settings()
+        first["thresholds"]["memory"] = 20
+        first["fleet"].append({"id": "test"})
+        second = load_settings()
+        self.assertEqual(second["thresholds"]["memory"], 90)
+        self.assertEqual(DEFAULT_SETTINGS["thresholds"]["memory"], 90)
+        self.assertEqual(second["fleet"], [])
+
+
+    def test_settings_watcher_reloads_only_when_saved_file_changes(self):
+        from sysmon.settings import SettingsWatcher, save_settings
+        watcher = SettingsWatcher()
+        self.assertIsNone(watcher.poll())
+        save_settings({"history_enabled": False, "interval": 2})
+        changed = watcher.poll()
+        self.assertFalse(changed["history_enabled"])
+        self.assertEqual(changed["interval"], 2)
+        self.assertIsNone(watcher.poll())
+        save_language("en")
+        changed = watcher.poll()
+        self.assertEqual(changed["language"], "en")
+        self.assertFalse(changed["history_enabled"])
+        self.path.unlink()
+        self.assertTrue(watcher.poll()["history_enabled"])
+        self.assertIsNone(watcher.poll())
+
+    def test_settings_watcher_reports_invalid_changes_then_accepts_repair(self):
+        from sysmon.settings import SettingsWatcher, save_settings
+        save_settings({"interval": 2})
+        watcher = SettingsWatcher()
+        self.path.write_text("{")
+        with self.assertRaises(SettingsError):
+            watcher.poll()
+        save_language("en")
+        self.assertEqual(watcher.poll()["language"], "en")
+        self.assertIsNone(watcher.poll())
+
+
+    def test_settings_watcher_handles_same_timestamp_writes_and_atomic_replacement(self):
+        from sysmon.settings import SettingsWatcher, save_settings
+        save_settings({"interval": 2})
+        watcher = SettingsWatcher()
+        original = self.path.stat()
+        self.path.write_text("{")
+        os.utime(self.path, ns=(original.st_atime_ns, original.st_mtime_ns))
+        with self.assertRaises(SettingsError):
+            watcher.poll()
+        save_language("en")
+        watcher.poll()
+        save_settings({"interval": 2})
+        watcher.poll()
+        original = self.path.stat()
+        replacement = self.path.with_suffix(".replacement")
+        replacement.write_text(self.path.read_text().replace('"interval": 2', '"interval": 3'))
+        self.assertEqual(replacement.stat().st_size, original.st_size)
+        os.utime(replacement, ns=(original.st_atime_ns, original.st_mtime_ns))
+        os.replace(replacement, self.path)
+        self.assertEqual(watcher.poll()["interval"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()
