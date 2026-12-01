@@ -4,20 +4,44 @@
 
 [English](README.md) | **繁體中文**
 
-Vital 是 Linux 與 Windows 的系統監視器，提供終端機介面與桌面、手機可用的網頁。除了 CPU、NVIDIA GPU、記憶體、程序、磁碟與網路流量，也可回查歷史尖峰、追蹤警報及監看多台 SSH 主機。預設每秒更新，支援繁體中文與英文。
+**為開發者、AI 運算與工作站打造的系統及 GPU 監控工具。**
+
+Vital 在終端機與桌面／手機網頁監控 Windows、Linux 主機。即時查看資源用量、回查數小時前的異常尖峰，並追到造成問題的程序。歷史與事件儲存在本機，多主機監控沿用既有 SSH 連線。
+
+**v0.3.0** · Linux／Windows／WSL2／Jetson Orin · 繁體中文／英文
+
+[安裝](#安裝與使用) · [歷史與警報](#歷史與警報) · [多主機與手機](#網頁多主機與手機) · [CLI 與 JSON](#取樣與匯出) · [授權](LICENSE)
+
+## 實際使用情境
+
+| 遇到的問題 | Vital 的操作流程 |
+| --- | --- |
+| 昨晚訓練變慢、記憶體用盡 | 按 `h` 開啟歷史，選 RAM 或 VRAM，查看尖峰時的程序；網頁可拖曳時間軸，點開程序查看完整指令。 |
+| GPU 顯存被占用，使用率卻很低 | 按 `a` 查看持續閒置占用及資源壓力事件，找出關聯程序；在本機終端選取程序後按 `d`，視情況暫停、恢復或終止。 |
+| 多台工作站同時跑實驗 | 按 `w` 開啟網頁，透過 SSH 新增主機並切換查看。各台主機有獨立歷史與事件，離線後也能回查。 |
+
+### 快速上手
+
+[安裝 Vital](#安裝與使用) 後執行 `vital`，Windows 也可直接雙擊打包好的 `vital.exe`。按 `F2` 開啟工具選單、`w` 開啟網頁、`h` 回看歷史、`a` 查看事件。預設畫面每秒更新，歷史每五秒記錄一次，保留七天。
+
+網頁監控在終端介面關閉後仍持續取樣；只需背景記錄時可執行 `vital --record`。程式與自動化工具可透過 `vital --json` 取得快照，或以 `vital --agent --interval 2` 持續接收 NDJSON 串流。
+
+本 repo 公開供閱覽與評估，使用及商業授權條件見 [LICENSE](LICENSE)。
 
 ## 介面
 
 ![Vital 概覽的時脈、記憶體速率與磁碟讀寫](docs/images/overview-zh-TW.png)
 
-畫面使用範例資料。
+終端機截圖使用範例資料。
+
+<details>
+<summary>更多終端機畫面</summary>
 
 ![Vital GPU 核心與顯存時脈及各程序用量](docs/images/gpu-zh-TW.png)
 
 ![磁碟讀寫圖表與各裝置的 I/O 明細](docs/images/storage-zh-TW.png)
 
-<details>
-<summary>English interface</summary>
+**英文介面**
 
 ![Vital English overview](docs/images/overview-en.png)
 
@@ -50,16 +74,6 @@ Linux 和 WSL2 用 `sudo .venv/bin/vital` 量測 TCP 和 UDP，一般權限可�
 - 可顯示 Unicode 的終端機；繁中介面需要中文字型。
 - 獨立 NVIDIA GPU 透過驅動程式的 NVML 讀取。Jetson Orin（JetPack 5）直接讀取系統提供的 GPU 負載、核心時脈與溫度。
 
-WSL2 請在 Linux 發行版內安裝與執行；CPU、記憶體與程序數值來自 WSL 環境。NVIDIA GPU 透過 Windows 驅動程式提供的 NVML 讀取。WSL 的 GPU 程序清單可能不完整；逐程序 GPU 使用率顯示 `—`，避免混用 Windows 與 Linux PID。驅動程式未提供的逐程序顯存也顯示 `—`，JSON 為 `null`。參閱 [NVIDIA 的 WSL 支援範圍](https://docs.nvidia.com/cuda/wsl-user-guide/index.html#features-not-yet-supported)。
-
-Jetson Orin 的 CPU 與 GPU 共用系統 RAM，介面會顯示「共用系統 RAM」。目前的 sysfs 取樣不提供逐程序 GPU 資料、獨立顯存用量或單獨 GPU 功率；缺失數值在 JSON 中為 `null`。
-
-Windows 版會顯示 CPU 拓撲、快取容量及磁碟忙碌率。Windows 有提供 RAPL Energy Meter 時，也會顯示 Intel CPU 封裝功耗。CPU 頁的 DPC 時間對應 JSON 的 `softirq` 欄位。Windows 快照的 `load` 和 `iowait` 為 `null`。
-
-Windows 的 CPU 使用率支援單一處理器群組，通常最多 64 個邏輯處理器。[psutil 處理器群組問題](https://github.com/giampaolo/psutil/issues/2972)
-
-Windows 的 NVIDIA GPU 數值來自驅動程式的 NVML。NVML 有提供的逐程序顯存會照常顯示；WDDM 下未提供時顯示 `—`，JSON 為 `null`。逐程序 GPU 使用率取決於驅動程式。[NVML 程序記憶體](https://docs.nvidia.com/deploy/nvml-api/latest/api/structnvmlProcessInfo__t.html)
-
 ### 在 Linux 或 WSL2 安裝
 
 ```bash
@@ -75,9 +89,11 @@ vital
 
 ### 在 Windows 安裝
 
-在專案目錄開啟 PowerShell，使用 Python 3.10 以上執行以下指令。
+在 PowerShell 使用 Python 3.10 以上執行：
 
 ```powershell
+git clone https://github.com/susuky/system_monitor.git
+cd system_monitor
 python -m venv .venv-windows
 .\.venv-windows\Scripts\python.exe -m pip install -e .
 .\.venv-windows\Scripts\vital.exe
@@ -102,11 +118,11 @@ PowerShell 允許本機指令碼時，也可用 `.\vital.ps1` 啟動並傳入參
 
 Linux 與 Windows 的修改都放在這個 repo。部署腳本在原生 Windows 執行，透過既有 SSH 連線取得目前的來源，執行原生 Windows 測試、打包獨立執行檔，再更新並開啟桌面上的版本。
 
-已有 `ll1` SSH 別名時，可在 PowerShell 執行：
+例如已有 `build-host` SSH 別名，來源 repo 位於 `/home/user/system_monitor`，可在 PowerShell 執行：
 
 ```powershell
-scp ll1:/home/nvidia/ping/system_monitor/scripts/deploy_windows.py .\deploy_windows.py
-python .\deploy_windows.py --host ll1 --source /home/nvidia/ping/system_monitor --destination "$env:LOCALAPPDATA\VitalBuild"
+scp build-host:/home/user/system_monitor/scripts/deploy_windows.py .\deploy_windows.py
+python .\deploy_windows.py --host build-host --source /home/user/system_monitor --destination "$env:LOCALAPPDATA\VitalBuild"
 ```
 
 使用 Git for Windows 的 SSH 時，加上 `--ssh "C:\Program Files\Git\usr\bin\ssh.exe"`；指定其他 SSH 設定檔可用 `--ssh-config "C:\path\to\config"`。`--prepare-only` 只同步來源及安裝打包相依套件，`--no-launch` 則完成桌面版安裝後不開啟視窗。
@@ -233,7 +249,7 @@ vital --record
 vital --web
 ```
 
-開啟 [http://127.0.0.1:8765](http://127.0.0.1:8765)。桌面與手機版面都可切換主機、查看資源圖、搜尋程序、回看歷史、處理事件、調整設定及匯出 CSV。可用 `--port` 改變連接埠。
+開啟 [http://127.0.0.1:8765](http://127.0.0.1:8765)。桌面與手機版面都可切換主機、查看資源圖、搜尋程序、回看歷史、處理事件、調整設定及匯出 CSV。預設監聽 `127.0.0.1:8765`；已儲存的 `web_port` 設定可改變預設埠。手動啟動網頁時若需改用其他可用埠，可執行 `vital --web --port 8766`，再開啟對應網址。網頁提供監控與回查，本機程序控制在終端介面的 `d` 診斷視窗操作。
 
 ### 新增 SSH 主機
 
@@ -245,13 +261,13 @@ vital --web
 | SSH 連線 | `user@gpu-server`，或既有 SSH 別名 |
 | Agent 指令 | `vital --agent --interval 2` |
 
-遠端 SSH shell 的 `PATH` 不同時，可填執行檔的完整路徑。例如 Windows 網頁監控已有 `ll1` 別名，就填 SSH 連線 `ll1`，Agent 指令填：
+遠端 SSH shell 的 `PATH` 不同時，可填執行檔的完整路徑。例如遠端 Linux 主機將 Vital 安裝在使用者的 local bin 目錄，Agent 指令可填：
 
 ```text
-/home/nvidia/.local/bin/vital --agent --interval 2
+/home/user/.local/bin/vital --agent --interval 2
 ```
 
-Agent 會持續輸出每行一筆的 JSON 快照。網頁按主機分開記錄，顯示連線失敗原因，主機恢復後會重新連線。在「設定 → SSH 主機」可編輯或移除主機。
+Agent 會持續輸出每行一筆的 JSON 快照。網頁按主機分開記錄，顯示連線失敗原因，主機恢復後會重新連線。遠端主機離線時仍可選取既有歷史時間，查看當時的 GPU 數值與已記錄的程序；本機網頁與採集照常運作。在「設定 → SSH 主機」可編輯或移除主機。
 
 ### 從手機或另一台電腦開啟
 
@@ -261,7 +277,15 @@ Agent 會持續輸出每行一筆的 JSON 快照。網頁按主機分開記錄�
 ssh -N -L 8765:127.0.0.1:8765 user@monitor-host
 ```
 
-接著在連線裝置開啟 [http://127.0.0.1:8765](http://127.0.0.1:8765)。手機 SSH app 可建立本機連接埠 `8765` 到主機 `127.0.0.1:8765` 的轉送，使用瀏覽器期間保持連線。
+接著在連線裝置開啟 [http://127.0.0.1:8765](http://127.0.0.1:8765)。手機 SSH app 可建立本機連接埠 `8765` 到主機 `127.0.0.1:8765` 的轉送，使用瀏覽器期間保持連線。若已更改網頁連接埠，SSH 轉送的目的埠請使用實際監聽的連接埠。
+
+### 常見問題
+
+| 現象 | 處理方式 |
+| --- | --- |
+| 網頁開不起來 | 查看歷史資料庫旁的 `web.log`。若設定的埠已被占用，可透過 `--web --port PORT` 改用未占用的埠。 |
+| SSH 主機顯示離線 | 執行 `ssh -o BatchMode=yes user@gpu-server vital --version` 測試，依介面顯示的 SSH 錯誤與遠端 Agent 路徑排查。既有歷史仍可查閱。 |
+| Windows 逐程序顯存為 `—` | NVIDIA 驅動未提供逐程序數值，可查看整卡顯存與程序指令；缺失值在 JSON 中維持 `null`。 |
 
 ## 取樣與匯出
 
@@ -302,6 +326,18 @@ vital --json --demo-gpus 4 -i 1 -n 3
 - Linux 的 CPU 溫度來自硬體感測器，CPU 功率由 RAPL 封裝能耗差值算出。
 - GPU 程序的 GPU% 來自 NVML 最近的 SM 使用率樣本；沒有近期樣本或硬體不支援時顯示 `—`。顯存百分比為該程序占整張卡顯存總量的比例，主記憶體為 RSS。
 - 感測器不存在或讀取權限不足時顯示 `—`，JSON 為 `null`。CPU 頁會顯示功率讀取狀態。
+
+### 各平台的資料來源與支援範圍
+
+WSL2 請在 Linux 發行版內安裝與執行；CPU、記憶體與程序數值來自 WSL 環境。NVIDIA GPU 透過 Windows 驅動程式提供的 NVML 讀取。WSL 的 GPU 程序清單可能不完整；逐程序 GPU 使用率顯示 `—`，避免混用 Windows 與 Linux PID。驅動程式未提供的逐程序顯存也顯示 `—`，JSON 為 `null`。參閱 [NVIDIA 的 WSL 支援範圍](https://docs.nvidia.com/cuda/wsl-user-guide/index.html#features-not-yet-supported)。
+
+Jetson Orin 的 CPU 與 GPU 共用系統 RAM，介面會顯示「共用系統 RAM」。目前的 sysfs 取樣不提供逐程序 GPU 資料、獨立顯存用量或單獨 GPU 功率；缺失數值在 JSON 中為 `null`。
+
+Windows 版會顯示 CPU 拓撲、快取容量及磁碟忙碌率。Windows 有提供 RAPL Energy Meter 時，也會顯示 Intel CPU 封裝功耗。CPU 頁的 DPC 時間對應 JSON 的 `softirq` 欄位。Windows 快照的 `load` 和 `iowait` 為 `null`。
+
+Windows 的 CPU 使用率支援單一處理器群組，通常最多 64 個邏輯處理器。[psutil 處理器群組問題](https://github.com/giampaolo/psutil/issues/2972)
+
+Windows 的 NVIDIA GPU 數值來自驅動程式的 NVML。NVML 有提供的逐程序顯存會照常顯示；WDDM 下未提供時顯示 `—`，JSON 為 `null`。逐程序 GPU 使用率取決於驅動程式。[NVML 程序記憶體](https://docs.nvidia.com/deploy/nvml-api/latest/api/structnvmlProcessInfo__t.html)
 
 ## Linux 與 WSL2 效能量測
 
