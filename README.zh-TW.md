@@ -58,7 +58,7 @@ Windows 版會顯示 CPU 拓撲、快取容量及磁碟忙碌率。Windows 有�
 
 Windows 的 CPU 使用率支援單一處理器群組，通常最多 64 個邏輯處理器。[psutil 處理器群組問題](https://github.com/giampaolo/psutil/issues/2972)
 
-NVIDIA GPU 數值來自 Windows 驅動程式的 NVML。WDDM 模式下，Vital 從 Windows 讀取逐程序專用顯存並對應到 NVIDIA 顯示卡。逐程序 GPU 使用率取決於驅動程式。
+Windows 的 NVIDIA GPU 數值來自驅動程式的 NVML。NVML 有提供的逐程序顯存會照常顯示；WDDM 下未提供時顯示 `—`，JSON 為 `null`。逐程序 GPU 使用率取決於驅動程式。[NVML 程序記憶體](https://docs.nvidia.com/deploy/nvml-api/latest/api/structnvmlProcessInfo__t.html)
 
 ### 在 Linux 或 WSL2 安裝
 

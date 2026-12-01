@@ -76,6 +76,10 @@ class SettingsTests(unittest.TestCase):
             "Cannot read NVIDIA GPU: Driver not loaded",
         )
         self.assertEqual(translate_status("無權讀取 CPU 功耗", "en"), "Permission denied reading CPU power")
+        self.assertEqual(
+            translate_status("Windows WDDM 未提供逐程序顯存", "en"),
+            "Windows WDDM does not expose per-process VRAM",
+        )
 
     def run_cli(self, *args):
         return subprocess.run(

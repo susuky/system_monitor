@@ -469,6 +469,18 @@ class CollectorTests(unittest.TestCase):
             self.assertIsNone(rows[3][field])
         self.assertEqual(rows[3]["name"], "gpu-process-3")
         self.assertEqual(rows[3]["command"], "")
+        # Real WDDM samples reported 13 GiB for one process on a 3.6 GiB-used
+        # adapter. Even a smaller PDH value must not replace unavailable NVML VRAM.
+        windows_counters = {(0, 0x13AF4, 0): {1: 800, 2: 13_426_765_824, 3: 50}}
+        with patch.object(collector, "_gpu_process_utilization", return_value={}):
+            gpus, status = collector._gpus([host], windows_counters)
+        rows = {row["pid"]: row for row in gpus[0]["processes"]}
+        self.assertEqual(rows[1]["memory"], 120)
+        self.assertEqual(rows[1]["memory_percent"], 12.0)
+        self.assertIsNone(rows[2]["memory"])
+        self.assertIsNone(rows[2]["memory_percent"])
+        self.assertIsNone(rows[3]["memory"])
+        self.assertEqual(status, "Windows WDDM 未提供逐程序顯存")
         collector._wsl = True
         gpus, status = collector._gpus([host])
         self.assertEqual(status, "WSL 未提供完整 GPU 程序清單")

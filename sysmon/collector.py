@@ -634,15 +634,13 @@ class Collector:
                             "host_memory": host.get("memory"), "command": host.get("command", ""),
                         }
             process_usage = self._gpu_process_utilization(handle, set(gpu_processes))
-            dedicated = {}
-            if windows_vram and any(row["memory"] is None for row in gpu_processes.values()):
-                pci = query(nvml.nvmlDeviceGetPciInfo, handle)
-                if pci is not None:
-                    adapter = self._windows_counters.gpu_adapter_key(pci.busId)
-                    dedicated = windows_vram.get(adapter, {})
+            # WDDM GPU Process Memory / Dedicated Usage counters can keep growing
+            # after resources are released (Microsoft KB4490156). Preserve NVML's
+            # unavailable value instead of presenting that counter as resident VRAM.
+            if (windows_vram is not None and any(row["memory"] is None for row in gpu_processes.values())
+                    and "Windows WDDM 未提供逐程序顯存" not in errors):
+                errors.append("Windows WDDM 未提供逐程序顯存")
             for pid, row in gpu_processes.items():
-                if row["memory"] is None:
-                    row["memory"] = dedicated.get(pid)
                 row["gpu_utilization"] = process_usage.get(pid)
                 row["memory_percent"] = (
                     row["memory"] / memory.total * 100

@@ -58,7 +58,7 @@ On Windows, Vital reads CPU topology and cache sizes, disk active time, and Inte
 
 Windows CPU utilization support covers a single processor group, typically up to 64 logical processors. [psutil processor group issue](https://github.com/giampaolo/psutil/issues/2972)
 
-Windows NVIDIA GPU readings use the driver's NVML library. On WDDM, Vital reads per-process dedicated memory from Windows and matches it to the NVIDIA adapter. Per-process GPU usage depends on the driver.
+Windows NVIDIA GPU readings use the driver's NVML library. Vital preserves valid per-process VRAM readings returned by NVML. When NVML does not provide per-process VRAM under WDDM, Vital shows `—`, or `null` in JSON. Per-process GPU usage depends on the driver. [NVML process memory](https://docs.nvidia.com/deploy/nvml-api/latest/api/structnvmlProcessInfo__t.html)
 
 ### Install on Linux or WSL2
 

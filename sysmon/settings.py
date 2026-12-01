@@ -241,6 +241,7 @@ _STATUS_EN = {
     "無法讀取 NVIDIA GPU": "Cannot read NVIDIA GPU",
     "未偵測到 NVIDIA GPU": "No NVIDIA GPU detected",
     "WSL 未提供完整 GPU 程序清單": "WSL does not expose all GPU processes",
+    "Windows WDDM 未提供逐程序顯存": "Windows WDDM does not expose per-process VRAM",
     "Jetson GPU 程序資料不可用": "Jetson GPU process data unavailable",
     "無法讀取 Jetson GPU 使用率": "Cannot read Jetson GPU utilization",
     "無權讀取": "Permission denied",
