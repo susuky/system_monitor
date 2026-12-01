@@ -30,6 +30,26 @@ Vital is publicly viewable for evaluation. See [LICENSE](LICENSE) for usage and 
 
 ## Interface
 
+### Web dashboard
+
+Monitor several hosts, review live resource usage, and trace a historical peak back to its recorded processes.
+
+![Vital web dashboard — live CPU, RAM, GPU and VRAM monitoring, history and process list](docs/images/vital-web-live-en.png)
+
+**Events and history replay** — open an alert and inspect the snapshot at the recorded peak.
+
+![Vital events — offline host, GPU memory pressure and idle GPU alerts](docs/images/vital-web-events-en.png)
+
+![Vital history replay — VRAM peak of 98.5% and the processes recorded at that moment](docs/images/vital-web-history-en.png)
+
+**Mobile layout** — host selection, resource cards, history and bottom navigation.
+
+<img src="docs/images/vital-web-phone-zh-TW.png" alt="Vital mobile dashboard in Traditional Chinese" width="360">
+
+All web screenshots show the actual v0.3.0 interface running with illustrative demo data. The mobile screenshot uses a 500-pixel-wide browser viewport.
+
+### Terminal interface
+
 ![Vital overview showing clock speeds and disk throughput](docs/images/overview-en.png)
 
 Terminal screenshots use sample data.

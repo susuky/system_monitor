@@ -30,6 +30,26 @@ Vital 在終端機與桌面／手機網頁監控 Windows、Linux 主機。即時
 
 ## 介面
 
+### 網頁儀表板
+
+在同一畫面監看多台主機的即時資源與歷史趨勢，並從異常尖峰追到當時的程序。
+
+![Vital 網頁儀表板：CPU、RAM、GPU、VRAM、歷史與程序清單](docs/images/vital-web-live-zh-TW.png)
+
+**事件與歷史回放**：從警報進入對應的尖峰取樣，查看當時的 GPU 與程序用量。
+
+![Vital 事件清單：主機離線、顯存壓力及 GPU 閒置占用警報](docs/images/vital-web-events-en.png)
+
+![Vital 歷史回放：VRAM 98.5% 尖峰及對應程序](docs/images/vital-web-history-en.png)
+
+**手機版面**：主機切換、資源卡片、歷史曲線及底部導覽。
+
+<img src="docs/images/vital-web-phone-zh-TW.png" alt="Vital 繁中手機版儀表板" width="360">
+
+以上為 v0.3.0 真實網頁介面，使用獨立示範資料；事件與歷史回放為英文介面，手機截圖採 500px 寬的瀏覽器視窗。
+
+### 終端機介面
+
 ![Vital 概覽的時脈、記憶體速率與磁碟讀寫](docs/images/overview-zh-TW.png)
 
 終端機截圖使用範例資料。
