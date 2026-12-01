@@ -101,7 +101,13 @@ psutil.wait_procs(processes,timeout=5)
         run([*ssh, args.host, f"mkdir -p {remote}/dist && cat > {remote}/dist/vital.exe"], stdin=stream)
     print(f"Installed {desktop}", flush=True)
     if not args.no_launch:
-        subprocess.Popen([str(desktop)], cwd=desktop.parent, creationflags=subprocess.CREATE_NEW_CONSOLE)
+        terminal = shutil.which("wt.exe")
+        if terminal:
+            # Start inside Terminal directly; automatic console handoff can fail from automation.
+            run([terminal, "-w", "new", "new-tab", "--title", "Vital",
+                 "--startingDirectory", desktop.parent, desktop])
+        else:
+            subprocess.Popen([str(desktop)], cwd=desktop.parent, creationflags=subprocess.CREATE_NEW_CONSOLE)
     return 0
 
 
