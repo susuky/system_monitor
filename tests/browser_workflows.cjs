@@ -197,6 +197,20 @@ class Protocol {
     };
 
     await command('Page.navigate', {url:config.url});
+    if(config.demo){
+      const sample=await waitState(s=>s.hostId.startsWith('demo:')&&s.rows.length>0,'demo sample');
+      await tap('[data-view=events]');
+      await waitState(s=>s.view==='view-events','demo events view');
+      const data=await evaluate("fetch('/api/events').then(r=>r.json())");
+      assert.ok(data.total>0,'The demo collector has recorded incidents');
+      const scope=await evaluate("document.querySelector('#event-host').value");
+      assert.equal(scope,sample.hostId,'The first event scope resolves to the canonical demo host');
+      const visible=await waitState(s=>s.events.includes('VRAM pressure'),'first demo incident is visible');
+      assert.doesNotMatch(visible.events,/No events/);
+      assert.deepEqual(errors,[]);
+      process.stdout.write(JSON.stringify({width,height,passed:true,demo:{host:sample.hostId,events:data.total,scope}})+'\n');
+      return;
+    }
     const initial = await waitState(s => s.rows.some(r=>r.pid===4102) && /online/.test(s.statusClass) && !s.busy, 'initial live data');
     checkWidth(initial);
     const localHost = initial.hostId;
@@ -325,6 +339,9 @@ class Protocol {
     assert.doesNotMatch(eventScope.events,/ai-workstation|empty-node/, 'A host switch scopes the event list');
     const offline = events.find(e => e.rule==='host_offline' && e.host_id==='lab-node');
     assert.ok(offline, 'The fixture records the offline incident');
+    await tap('#event-host');await key('Home','Home',36);await key('Enter','Enter',13);
+    await waitState(s=>s.events.includes('ai-workstation')&&s.events.includes('lab-node'),'all-host incident list before inspection');
+    const eventListURL=await evaluate('location.href');
     const delayResponse = await fetch(new URL('/__fixture__/delay', config.url), {
       method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({seconds:.5})
     });
@@ -340,6 +357,13 @@ class Protocol {
     assert.equal(offlineHistory.timeline, Number(config.offlineAt), 'Offline inspection uses the last recorded snapshot');
     assert.ok(offlineHistory.rows.length, 'Offline history still supplies recorded process attribution');
     checkWidth(offlineHistory);
+    await evaluate('history.back()');
+    await waitState(s=>s.view==='view-events','browser back to incident list');
+    assert.equal(await evaluate('location.href'),eventListURL,'Browser Back preserves the original event scope');
+    assert.equal(await evaluate("document.querySelector('#event-host').value"),'');
+    await waitState(s=>s.events.includes('ai-workstation')&&s.events.includes('lab-node'),'all-host event list restored');
+    await tap('[data-inspect-event="' + offline.id + '"]');
+    await waitState(s=>s.hostId==='lab-node'&&/historical/.test(s.statusClass)&&!s.busy,'offline inspection from restored list');
     await tap('#return-live');
     const offlineLive = await waitState(s => /offline/.test(s.statusClass) && !s.busy && s.contextHidden && s.summaryHidden, 'offline return to live');
     assert.equal(offlineLive.count, 0);

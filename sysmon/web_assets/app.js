@@ -329,7 +329,10 @@ async function loadState() {
   const generation=state.generation, data=await api('/api/state?'+query());
   if(generation!==state.generation)return;
   if(data.language!==state.language){state.language=data.language;language();}
-  if(state.host==='local'&&data.host!=='local')state.host=data.host;
+  if(state.host==='local'&&data.host!=='local'){
+    if(state.eventHost==='local')state.eventHost=data.host;
+    state.host=data.host;renderEvents();
+  }
   state.hosts=data.hosts;state.live=data.snapshot;renderHosts();
   if(!state.at&&!state.selectionPending)renderResources(state.live);
   $('#recording-label').textContent=data.recording?t('recording'):t('recordOff');
@@ -439,7 +442,6 @@ async function switchHost(id,{at=null,until=null}={}){
   state.historyUntil=until??(at===null?null:Math.min(Date.now()/1000,at+state.seconds/2));
   renderSelectedSummary();renderResources(null);renderProcesses({rows:[],total:0,timestamp:null});renderHistory();renderHosts();
   await Promise.all([loadState(),loadHistory(),loadProcesses(),loadEvents()]);
-  if(generation===state.generation)syncLocation();
   return generation===state.generation;
 }
 async function refresh(){try{await loadState();if(state.view==='monitor')await loadProcesses();}catch(error){banner(`${t('disconnected')} ${error.message}`,'connection');$('#connection-status').className='status offline';$('#connection-status').textContent=t('offline');}}
@@ -447,7 +449,7 @@ document.addEventListener('click', async(event)=>{
   const target=event.target.closest('button,a');if(!target)return;
   try {
     if(target.dataset.view)showView(target.dataset.view);
-    if(target.dataset.host)await switchHost(target.dataset.host);
+    if(target.dataset.host){if(await switchHost(target.dataset.host))syncLocation(true);}
     if(target.dataset.metric){
       const metric=target.dataset.metric,{at,exact}=selectionTarget(state),gpuIndex=state.pendingSelection?.gpuIndex??state.selectedGpu;
       if(at!==null)await selectSample(historyIndex(state.series,at,metric),at,{metric,exact,gpuIndex});
@@ -458,12 +460,12 @@ document.addEventListener('click', async(event)=>{
     if(target.dataset.inspectEvent){const e=state.events.find(e=>e.id===Number(target.dataset.inspectEvent));if(e)await inspectEvent(e);}
     if(target.dataset.connectHost){await switchHost(target.dataset.connectHost);showView('monitor');}
     if(target.dataset.editHost)hostDialog(target.dataset.editHost);
-    if(target.dataset.removeHost){const id=target.dataset.removeHost;state.settings=await api('/api/settings',{fleet:state.settings.fleet.filter(h=>h.id!==id)});renderConfiguredHosts();if(state.host===id)await switchHost('local');else await loadState();toast(t('saved'));}
+    if(target.dataset.removeHost){const id=target.dataset.removeHost;state.settings=await api('/api/settings',{fleet:state.settings.fleet.filter(h=>h.id!==id)});renderConfiguredHosts();if(state.host===id)await switchHost('local');else await loadState();syncLocation();toast(t('saved'));}
     if(target.classList.contains('close-dialog'))target.closest('dialog').close();
   }catch(error){banner(error.message);}
 });
 $('#process-rows').addEventListener('click',event=>{const row=event.target.closest('[data-process]');if(row)detail(Number(row.dataset.process));});
-$('#mobile-host').addEventListener('change',()=>switchHost($('#mobile-host').value).catch(e=>banner(e.message)));
+$('#mobile-host').addEventListener('change',async()=>{try{if(await switchHost($('#mobile-host').value))syncLocation(true);}catch(error){banner(error.message);}});
 $('#refresh').addEventListener('click',()=>Promise.all([refresh(),loadHistory(),loadEvents()]).catch(e=>banner(e.message)));
 $('#return-live').addEventListener('click',()=>backToLive().catch(e=>banner(e.message)));
 $('#previous').addEventListener('click',()=>{state.offset=Math.max(0,state.offset-25);loadProcesses().catch(e=>banner(e.message));});

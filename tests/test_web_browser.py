@@ -40,11 +40,11 @@ CHROME = chrome_path()
 
 @unittest.skipUnless(NODE and CHROME, "Node 22+ and Chrome are required for browser workflows")
 class BrowserWorkflowTests(unittest.TestCase):
-    def run_viewport(self, width, height):
-        with BrowserFixture() as fixture:
+    def run_viewport(self, width, height, *, demo=False):
+        with BrowserFixture(demo=demo) as fixture:
             config = {
                 **fixture.config(), "chrome": CHROME,
-                "width": width, "height": height,
+                "width": width, "height": height, "demo": demo,
                 "artifactDir": os.environ.get("VITAL_BROWSER_ARTIFACTS"),
             }
             result = subprocess.run(
@@ -55,6 +55,9 @@ class BrowserWorkflowTests(unittest.TestCase):
             evidence = json.loads(result.stdout)
             self.assertEqual(evidence["width"], width)
             print(json.dumps(evidence, ensure_ascii=False), flush=True)
+
+    def test_demo_host_events_are_visible_on_first_navigation(self):
+        self.run_viewport(390, 844, demo=True)
 
     def test_desktop_incident_offline_and_gpu_capacity(self):
         self.run_viewport(1280, 960)

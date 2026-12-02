@@ -53,7 +53,7 @@ class SyntheticFleet:
 class BrowserFixture:
     """A loopback server and temporary SQLite database, with no collectors."""
 
-    def __init__(self):
+    def __init__(self, *, demo=False):
         self.directory = tempfile.TemporaryDirectory(prefix="vital-browser-test-")
         self.environment = patch.dict(os.environ, {
             "XDG_CONFIG_HOME": self.directory.name,
@@ -71,7 +71,7 @@ class BrowserFixture:
         self.settings = save_settings(self.settings)
         self.store = HistoryStore(self.settings["history_path"])
         self.session = MonitoringSession(self.settings, store=self.store)
-        self.controller = MonitorController(self.settings, session=self.session)
+        self.controller = MonitorController(self.settings, session=self.session, demo_gpus=2 if demo else 0)
         self.base_time = int(time.time()) - 610
         self.peak = self.base_time + 400
         self.offline_at = self.base_time + 190
