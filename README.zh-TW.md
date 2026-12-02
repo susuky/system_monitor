@@ -267,6 +267,14 @@ vital --record
 
 歷史與事件存放在執行記錄器或網頁監控的主機。SSH 的 `--agent` 串流會將即時取樣送到該網頁監控端。使用模擬 GPU 時，歷史會另列為 `demo:` 主機。
 
+### 離開頁面後接收通知
+
+在「設定 → 通知」選擇 **Slack**、**Discord** 或「自訂 webhook（JSON）」，貼上接收端的 Webhook URL，再按「儲存並測試」。畫面會顯示送達結果或接收端的 HTTP 錯誤。清空 URL 並儲存即可停用。
+
+警報發生及恢復時各傳送一次，內容包含主機、資源、數值與門檻。持續高負載會更新既有事件，不會每次取樣都重複傳送。Vital 持續執行時，通知在背景傳送，瀏覽器可以關閉；本機資源警報與遠端主機離線、恢復事件使用相同接收端。
+
+接收端可依 [Slack incoming webhook 說明](https://docs.slack.dev/messaging/sending-messages-using-incoming-webhooks/)或 [Discord webhook 文件](https://docs.discord.com/developers/resources/webhook)建立；JSON 格式適合自行管理的接收端。通知設定會與其他 Vital 設定一同儲存。
+
 ## 網頁、多主機與手機
 
 按 `w` 啟動或開啟背景網頁監控；關閉終端介面後，網頁的採集程序會繼續運作。也可以直接啟動網頁伺服器：

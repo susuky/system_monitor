@@ -267,6 +267,14 @@ Events support host, keyword, date range, and active-status filters, including p
 
 Normal history follows the retention period. Retained incidents keep their exact peak snapshot, and offline incidents keep the last snapshot before disconnection. Those older snapshots are removed when the referencing events expire.
 
+### Notifications while you are away
+
+In **Settings → Notifications**, choose **Slack**, **Discord**, or **Custom webhook (JSON)**, paste the receiving webhook URL, and select **Save & test**. The page reports delivery or the receiver's HTTP error. Clear the URL and save to turn notifications off.
+
+Vital sends one message when an alert opens and one when it recovers, including the host, resource, reading, and threshold. Continued high readings update the event without sending another message each sample. Delivery runs in the background while Vital is running, so the browser can be closed. Local resource alerts and remote-host offline/recovery events use the same destination.
+
+Create a destination using the [Slack incoming webhook guide](https://docs.slack.dev/messaging/sending-messages-using-incoming-webhooks/) or [Discord webhook documentation](https://docs.discord.com/developers/resources/webhook). The JSON format is intended for a receiver you control. Notification settings are saved with the other Vital settings.
+
 ## Web Dashboard, Multiple Hosts, and Phones
 
 Press `w` to start or open the background dashboard. Its collector continues after the terminal interface closes. To run the web server directly:

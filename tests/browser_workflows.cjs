@@ -104,7 +104,7 @@ class Protocol {
     const {targetId} = await protocol.call('Target.createTarget', {url:'about:blank'});
     const {sessionId} = await protocol.call('Target.attachToTarget', {targetId, flatten:true});
     const command = (method, params) => protocol.call(method, params, sessionId);
-    const errors = [], failedRequests = [], expectedMissingHistory = [];
+    const errors = [], failedRequests = [], expectedMissingHistory = [], expectedNotificationFailures = [];
     protocol.listeners.add(message => {
       if (message.sessionId !== sessionId) return;
       if (message.method === 'Runtime.exceptionThrown') {
@@ -117,6 +117,8 @@ class Protocol {
           const url = new URL(response.url);
           if (response.status===404 && url.pathname==='/api/snapshot' && url.searchParams.get('host')==='empty-node') {
             expectedMissingHistory.push({url:response.url, status:response.status});
+          } else if(response.status===502 && url.pathname==='/api/notifications/test'){
+            expectedNotificationFailures.push({status:response.status});
           } else failedRequests.push({url:response.url, status:response.status});
         }
       }
@@ -450,6 +452,51 @@ class Protocol {
     assert.equal(updatedSettings.interval,2);
     assert.equal(updatedSettings.alert_duration,0);
     assert.equal(updatedSettings.thresholds.cpu,null,'Changing interval preserves disabled alert rules');
+    assert.equal(await evaluate("document.querySelector('#notification-result').textContent"),'Off');
+    assert.equal(await evaluate("document.querySelector('#notification-test').disabled"),true);
+    const notificationURL=new URL('/__fixture__/notify',config.url).href;
+    await tap('[name=notification_webhook_url]');await command('Input.insertText',{text:notificationURL});
+    const formats=['json','slack','discord'];
+    for(let index=0;index<formats.length;index++){
+      await tap('[name=notification_webhook_format]');await key('Home','Home',36);
+      for(let step=0;step<index;step++)await key('ArrowDown','ArrowDown',40);
+      await key('Enter','Enter',13);
+      await tap('#notification-test');
+      await eventually(()=>evaluate("document.querySelector('#notification-result').textContent.startsWith('Delivered')&&!document.querySelector('#notification-test').disabled"),'notification test delivered');
+      const received=await evaluate("fetch('/__fixture__/notifications').then(r=>r.json()).then(d=>d.messages)");
+      assert.equal(received.length,index+1,'One explicit test produces one notification');
+      const payload=received.at(-1);
+      if(formats[index]==='slack')assert.match(payload.text,/Vital/i);
+      else if(formats[index]==='discord'){
+        assert.match(payload.content,/Vital/i);
+        assert.deepEqual(payload.allowed_mentions,{parse:[]});
+      }else assert.match(JSON.stringify(payload),/test/i);
+      const saved=await evaluate("fetch('/api/settings').then(r=>r.json())");
+      assert.equal(saved.notification_webhook_url,notificationURL);
+      assert.equal(saved.notification_webhook_format,formats[index]);
+    }
+    checkWidth(await state());captures.push(await screenshot('notifications'));
+    await command('Page.reload',{ignoreCache:true});
+    await waitState(s=>s.view==='view-settings','notification settings reload');
+    await eventually(()=>evaluate("document.querySelector('[name=notification_webhook_url]').value==="+JSON.stringify(notificationURL)),'webhook persists');
+    assert.equal(await evaluate("document.querySelector('[name=notification_webhook_url]').type"),'password');
+    await tap('[name=language]');await key('Home','Home',36);await key('Enter','Enter',13);
+    await tap('#settings-form button[type=submit]');
+    await eventually(()=>evaluate("document.querySelector('#settings-result').textContent==='已儲存'"),'notification settings in Traditional Chinese');
+    assert.equal(await evaluate("document.querySelector('#notification-test').textContent"),'儲存並測試');
+    checkWidth(await state());captures.push(await screenshot('notifications-zh'));
+    await tap('[name=language]');await key('End','End',35);await key('Enter','Enter',13);
+    await tap('[name=notification_webhook_url]');await key('a','KeyA',65,2);
+    await command('Input.insertText',{text:new URL('/__fixture__/notify-fail',config.url).href});
+    await tap('#notification-test');
+    await eventually(()=>evaluate("document.querySelector('#notification-result').textContent.startsWith('Delivery failed')&&!document.querySelector('#notification-test').disabled"),'notification failure feedback');
+    assert.equal(expectedNotificationFailures.length,1);
+    assert.match(await evaluate("document.querySelector('#notification-result').textContent"),/503/);
+    await tap('[name=notification_webhook_url]');await key('a','KeyA',65,2);await key('Backspace','Backspace',8);
+    await tap('#settings-form button[type=submit]');
+    await eventually(()=>evaluate("document.querySelector('#notification-result').textContent==='Off'&&document.querySelector('#settings-result').textContent==='Saved'"),'blank webhook disables delivery');
+    assert.equal(await evaluate("document.querySelector('#notification-test').disabled"),true);
+    const notificationEvidence={formats,delivered:3,failureFeedback:true,disabled:true};
     await tap('#settings-add-host');
     const setup = await evaluate("({guide:document.querySelector('.host-setup').textContent,advanced:document.querySelector('#host-advanced').open,command:document.querySelector('#host-form [name=command]').value})");
     assert.match(setup.guide,/SSH/);
@@ -463,7 +510,7 @@ class Protocol {
     assert.deepEqual(errors, [], 'The workflow must not raise browser exceptions');
     assert.deepEqual(failedRequests, [], 'The workflow must not produce HTTP errors');
     const result = {
-      width,height,input:mobile?'touch':'mouse',passed:true,
+      width,height,input:mobile?'touch':'mouse',passed:true,notifications:notificationEvidence,
       incident:{id:incident.id,time:peak.context,timeline:peak.timeline,process:peak.rows.find(r=>r.pid===4102),vram:peak.vram,events:incidentText.trim()},
       offline:{historyTime:offlineHistory.context,lastSnapshot:offlineHistory.timeline,pendingMetricSwitch:offlineHistory.metric,liveStatus:offlineLive.status,liveProcesses:offlineLive.count,loading:offlineLive.busy,error:offlineLive.error},
       reconnect:{status:restored.status,processes:restored.count,error:restored.error},

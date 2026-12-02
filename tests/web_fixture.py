@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -118,14 +119,23 @@ class BrowserFixture:
         original = self.server.RequestHandlerClass
         fixture = self
         self.snapshot_delay = 0.0
+        self.notifications = []
 
         class FixtureHandler(original):
             def do_GET(self):
+                if self.path == "/__fixture__/notifications":
+                    return self.json({"messages": fixture.notifications})
                 if self.path.startswith("/api/snapshot?") and fixture.snapshot_delay:
                     time.sleep(fixture.snapshot_delay)
                 return super().do_GET()
 
             def do_POST(self):
+                if urlsplit(self.path).path in ("/__fixture__/notify", "/__fixture__/notify-fail"):
+                    data = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+                    if urlsplit(self.path).path.endswith("-fail"):
+                        return self.json({"error": "Synthetic receiver unavailable"}, 503)
+                    fixture.notifications.append(data)
+                    return self.json({"ok": True})
                 if self.path == "/__fixture__/delay":
                     data = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
                     fixture.snapshot_delay = min(1.0, max(0.0, float(data["seconds"])))
