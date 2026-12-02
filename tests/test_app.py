@@ -1174,7 +1174,10 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
 
             await pilot.press("space")
             frozen = app.snapshot["timestamp"]
-            await pilot.pause(0.7)
+            deadline = time.monotonic() + 10
+            while app.latest["timestamp"] <= frozen:
+                self.assertLess(time.monotonic(), deadline, "Collection did not continue while display was paused")
+                await pilot.pause(0.1)
             self.assertTrue(app.paused)
             self.assertEqual(app.snapshot["timestamp"], frozen)
             self.assertGreater(app.latest["timestamp"], frozen)
