@@ -381,6 +381,37 @@ class Protocol {
 
     await selectHost(localHost);
     await waitState(s => s.hostId===localHost && /online/.test(s.statusClass) && !s.busy, 'return to original host');
+    await tap('[data-view=events]');
+    await waitState(s => s.view==='view-events', 'event investigation tools');
+    await tap('#event-search');
+    await command('Input.insertText',{text:'4201'});
+    await waitState(s => s.events.includes('PID 4201') && !s.events.includes('PID 4102'), 'search event by culprit PID');
+    const filterURL = await evaluate('location.href');
+    assert.equal(new URL(filterURL).searchParams.get('q'),'4201');
+    await command('Page.reload',{ignoreCache:true});
+    await waitState(s => s.view==='view-events' && s.events.includes('PID 4201') && !s.events.includes('PID 4102'), 'event search survives reload');
+    await evaluate("(() => {const d=new Date();d.setDate(d.getDate()+2);const value=[d.getFullYear(),String(d.getMonth()+1).padStart(2,'0'),String(d.getDate()).padStart(2,'0')].join('-');const input=document.querySelector('#event-since');input.value=value;input.dispatchEvent(new Event('change',{bubbles:true}));})()");
+    await waitState(s => s.events==='No events', 'event date excludes older recovered incidents');
+    await evaluate("(() => {const input=document.querySelector('#event-since');input.value='';input.dispatchEvent(new Event('change',{bubbles:true}));})()");
+    await waitState(s => s.events.includes('PID 4201'), 'clearing event date restores matching incident');
+    await tap('#events-list [data-select-event]');
+    await eventually(()=>evaluate("!document.querySelector('#ack-events').disabled"),'event selection enables acknowledgement');
+    await tap('#ack-events');
+    await eventually(()=>evaluate("document.querySelectorAll('#events-list [data-ack]').length===0"),'selected event acknowledged');
+    const acknowledged = await evaluate("fetch('/api/events?q=4201').then(r=>r.json()).then(d=>d.events)");
+    assert.ok(acknowledged.length>0 && acknowledged.every(e=>e.acknowledged),'Batch acknowledgement persists');
+    await tap('#event-search');
+    await key('a','KeyA',65,2);await key('Backspace','Backspace',8);
+    await waitState(s => s.events.includes('PID 4102'), 'clear event search');
+    await tap('#select-events');await tap('#ack-events');
+    await eventually(()=>evaluate("document.querySelectorAll('#events-list [data-ack]').length===0"),'all visible unread events acknowledged');
+    const counts = await evaluate("fetch('/api/events').then(r=>r.json())");
+    assert.ok(counts.events.filter(e=>e.host_id==='local').every(e=>e.acknowledged));
+    assert.ok(counts.events.some(e=>e.host_id==='empty-node'&&!e.acknowledged),'Other host events stay unread');
+    assert.equal(counts.active_unread,counts.events.filter(e=>e.status==='active'&&!e.acknowledged).length);
+    checkWidth(await state());
+    captures.push(await screenshot('events'));
+
     await tap('[data-view=settings]');
     await waitState(s => s.view==='view-settings', 'settings navigation');
     await tap('#settings-form button[type=submit]');

@@ -111,9 +111,10 @@ const pct = (n) => finite(n) ? n.toFixed(1) : '—';
 const size = (n) => { if (!finite(n)) return '—'; const units=['B','KiB','MiB','GiB','TiB']; let i=0; while (n>=1024 && i<units.length-1) {n/=1024;i++;} return `${n.toFixed(i ? 1 : 0)} ${units[i]}`; };
 const max = (values) => values.filter(finite).length ? Math.max(...values.filter(finite)) : null;
 const sum = (values) => values.filter(finite).length ? values.reduce((a,b) => a+(finite(b)?b:0),0) : null;
-const state = {host:'local',view:'monitor',seconds:3600,metric:'cpu',series:[],range:null,live:null,at:null,selected:null,processes:[],offset:0,settings:null,hosts:[],events:[],eventHost:'',language:'zh-TW',generation:0,processRequest:0,historyRequest:0,selectionPending:false,pendingSelection:null,selectionPeak:false,selectedGpu:null,historyUntil:null,routeRestoring:false,errors:{}};
+const state = {host:'local',view:'monitor',seconds:3600,metric:'cpu',series:[],range:null,live:null,at:null,selected:null,processes:[],offset:0,settings:null,hosts:[],events:[],eventHost:'',eventOffset:0,eventTotal:0,eventRequest:0,activeUnread:0,language:'zh-TW',generation:0,processRequest:0,historyRequest:0,selectionPending:false,pendingSelection:null,selectionPeak:false,selectedGpu:null,historyUntil:null,routeRestoring:false,errors:{}};
+const eventSelection=new Set();
 const words = {
-  skip:['跳至內容','Skip to content'],monitor:['監控','Monitor'],events:['事件','Events'],settings:['設定','Settings'],hosts:['主機','Hosts'],history:['歷史','History'],export:['匯出 CSV','Export CSV'],returnLive:['返回即時','Back to live'],sample:['歷史取樣','History sample'],storageNetwork:['磁碟與網路','Storage & network'],processes:['程序','Processes'],process:['程序','Process'],user:['使用者','User'],state:['狀態','Status'],previous:['上一頁','Previous'],next:['下一頁','Next'],activeOnly:['僅顯示進行中','Active only'],collection:['取樣與歷史','Collection & history'],language:['語言','Language'],refreshSeconds:['更新間隔（秒）','Refresh interval (seconds)'],recordSeconds:['記錄間隔（秒）','Record interval (seconds)'],retention:['保留天數','Retention (days)'],recordHistory:['記錄歷史','Record history'],alertRules:['警報條件','Alert rules'],enableAlerts:['啟用警報','Enable alerts'],sustainSeconds:['持續時間（秒）','Sustained for (seconds)'],gpuTemp:['GPU 溫度 °C','GPU temperature °C'],diskPercent:['磁碟使用率 %','Disk usage %'],gpuIdle:['GPU 閒置門檻 %','GPU idle threshold %'],idleSeconds:['占用 VRAM 且閒置（秒）','VRAM allocated while idle (seconds)'],save:['儲存','Save'],saved:['已儲存','Saved'],unsaved:['尚未儲存','Unsaved changes'],advanced:['進階設定','Advanced'],installGuide:['遠端安裝說明','Remote installation'],hostSetup:['遠端主機需可用 SSH 登入，並已安裝 Vital。','Use an SSH-enabled host with Vital installed.'],connectionDetails:['查看連線','Check connection'],sshHosts:['SSH 主機','SSH hosts'],addHost:['新增主機','Add host'],editHost:['編輯主機','Edit host'],hostName:['名稱','Name'],sshTarget:['SSH 連線','SSH target'],agentCommand:['Agent 指令','Agent command'],cancel:['取消','Cancel'],connect:['連線','Connect'],command:['命令','Command'],copy:['複製','Copy'],copied:['已複製','Copied'],copyManual:['請選取命令後複製','Select the command to copy'],online:['即時','Live'],offline:['離線','Offline'],connecting:['連線中','Connecting'],recording:['記錄中','Recording'],recordOff:['歷史已暫停','Recording paused'],noGPU:['未偵測到 GPU','No GPU detected'],noLiveData:['尚無即時資料','No live data'],shared:['共用系統 RAM','Shared system RAM'],threads:['執行緒','threads'],devices:['張','devices'],receive:['網路接收','Network receive'],send:['網路傳送','Network send'],read:['磁碟讀取','Disk read'],write:['磁碟寫入','Disk write'],noProcesses:['沒有符合條件的程序','No matching processes'],loading:['載入中…','Loading…'],search:['搜尋程序、PID、使用者','Search process, PID, user'],nameSort:['名稱 A–Z','Name A–Z'],allProcesses:['所有程序','All processes'],topProcesses:['歷史高用量與 GPU 程序','Recorded top consumers & GPU processes'],noHistory:['尚無取樣；記錄中','No samples yet; recording'],recordDisabled:['歷史記錄已關閉','History recording is off'],disabled:['停用','Off'],noEvents:['目前沒有事件','No events'],allHosts:['所有主機','All hosts'],active:['進行中','Active'],resolved:['已恢復','Recovered'],ack:['標為已讀','Mark read'],acked:['已讀','Read'],viewSample:['回看','Inspect'],edit:['編輯','Edit'],remove:['移除','Remove'],noHosts:['尚未新增遠端主機','No remote hosts added'],close:['關閉','Close'],refresh:['重新整理','Refresh'],peak:['尖峰','Peak'],selectedTime:['回看時間','Snapshot'],parent:['父程序','Parent PID'],started:['啟動時間','Started'],priority:['優先權','Priority'],gpuMemory:['顯存','VRAM'],disconnected:['無法連線至 Vital，正在重新連線。','Cannot reach Vital. Reconnecting.'],stale:['資料已過期','Stale data'],error:['錯誤','Error'],threshold:['門檻','Threshold'],cpu:['CPU 持續高負載','Sustained CPU load'],memory:['RAM 接近滿載','RAM pressure'],gpu_memory:['VRAM 接近滿載','VRAM pressure'],gpu_temperature:['GPU 溫度過高','GPU temperature'],disk:['磁碟空間不足','Disk capacity'],gpu_idle:['GPU 占用顯存且閒置','GPU idle with VRAM allocated'],host_offline:['主機離線','Host offline'],duration:['持續','Duration'],navigation:['主要導覽','Main navigation'],processSort:['程序排序','Sort processes'],missingEventSample:['這個事件時間沒有歷史紀錄。','No history was recorded at this event time.'],total:['總量','Total'],available:['可用','Free'],highestKnown:['已知最高','Highest known'],current:['最新','Latest'],recoveredValue:['恢復時','At recovery'],filtersCleared:['已清除程序篩選，顯示事件當時用量。','Process filters cleared for this event.']
+  skip:['跳至內容','Skip to content'],monitor:['監控','Monitor'],events:['事件','Events'],settings:['設定','Settings'],hosts:['主機','Hosts'],history:['歷史','History'],export:['匯出 CSV','Export CSV'],returnLive:['返回即時','Back to live'],sample:['歷史取樣','History sample'],storageNetwork:['磁碟與網路','Storage & network'],processes:['程序','Processes'],process:['程序','Process'],user:['使用者','User'],state:['狀態','Status'],previous:['上一頁','Previous'],next:['下一頁','Next'],activeOnly:['僅顯示進行中','Active only'],collection:['取樣與歷史','Collection & history'],language:['語言','Language'],refreshSeconds:['更新間隔（秒）','Refresh interval (seconds)'],recordSeconds:['記錄間隔（秒）','Record interval (seconds)'],retention:['保留天數','Retention (days)'],recordHistory:['記錄歷史','Record history'],alertRules:['警報條件','Alert rules'],enableAlerts:['啟用警報','Enable alerts'],sustainSeconds:['持續時間（秒）','Sustained for (seconds)'],gpuTemp:['GPU 溫度 °C','GPU temperature °C'],diskPercent:['磁碟使用率 %','Disk usage %'],gpuIdle:['GPU 閒置門檻 %','GPU idle threshold %'],idleSeconds:['占用 VRAM 且閒置（秒）','VRAM allocated while idle (seconds)'],save:['儲存','Save'],saved:['已儲存','Saved'],unsaved:['尚未儲存','Unsaved changes'],advanced:['進階設定','Advanced'],installGuide:['遠端安裝說明','Remote installation'],hostSetup:['遠端主機需可用 SSH 登入，並已安裝 Vital。','Use an SSH-enabled host with Vital installed.'],connectionDetails:['查看連線','Check connection'],sshHosts:['SSH 主機','SSH hosts'],addHost:['新增主機','Add host'],editHost:['編輯主機','Edit host'],hostName:['名稱','Name'],sshTarget:['SSH 連線','SSH target'],agentCommand:['Agent 指令','Agent command'],cancel:['取消','Cancel'],connect:['連線','Connect'],command:['命令','Command'],copy:['複製','Copy'],copied:['已複製','Copied'],copyManual:['請選取命令後複製','Select the command to copy'],online:['即時','Live'],offline:['離線','Offline'],connecting:['連線中','Connecting'],recording:['記錄中','Recording'],recordOff:['歷史已暫停','Recording paused'],noGPU:['未偵測到 GPU','No GPU detected'],noLiveData:['尚無即時資料','No live data'],shared:['共用系統 RAM','Shared system RAM'],threads:['執行緒','threads'],devices:['張','devices'],receive:['網路接收','Network receive'],send:['網路傳送','Network send'],read:['磁碟讀取','Disk read'],write:['磁碟寫入','Disk write'],noProcesses:['沒有符合條件的程序','No matching processes'],loading:['載入中…','Loading…'],search:['搜尋程序、PID、使用者','Search process, PID, user'],nameSort:['名稱 A–Z','Name A–Z'],allProcesses:['所有程序','All processes'],topProcesses:['歷史高用量與 GPU 程序','Recorded top consumers & GPU processes'],noHistory:['尚無取樣；記錄中','No samples yet; recording'],recordDisabled:['歷史記錄已關閉','History recording is off'],disabled:['停用','Off'],noEvents:['目前沒有事件','No events'],allHosts:['所有主機','All hosts'],eventSearch:['搜尋事件、程序或 PID','Search events, process or PID'],dateFrom:['開始日期','From'],dateUntil:['結束日期','To'],selectAll:['全選未讀','Select unread'],clearSelection:['清除選取','Clear selection'],dateOrder:['結束日期須在開始日期之後。','The end date must follow the start date.'],active:['進行中','Active'],resolved:['已恢復','Recovered'],ack:['標為已讀','Mark read'],acked:['已讀','Read'],viewSample:['回看','Inspect'],edit:['編輯','Edit'],remove:['移除','Remove'],noHosts:['尚未新增遠端主機','No remote hosts added'],close:['關閉','Close'],refresh:['重新整理','Refresh'],peak:['尖峰','Peak'],selectedTime:['回看時間','Snapshot'],parent:['父程序','Parent PID'],started:['啟動時間','Started'],priority:['優先權','Priority'],gpuMemory:['顯存','VRAM'],disconnected:['無法連線至 Vital，正在重新連線。','Cannot reach Vital. Reconnecting.'],stale:['資料已過期','Stale data'],error:['錯誤','Error'],threshold:['門檻','Threshold'],cpu:['CPU 持續高負載','Sustained CPU load'],memory:['RAM 接近滿載','RAM pressure'],gpu_memory:['VRAM 接近滿載','VRAM pressure'],gpu_temperature:['GPU 溫度過高','GPU temperature'],disk:['磁碟空間不足','Disk capacity'],gpu_idle:['GPU 占用顯存且閒置','GPU idle with VRAM allocated'],host_offline:['主機離線','Host offline'],duration:['持續','Duration'],navigation:['主要導覽','Main navigation'],processSort:['程序排序','Sort processes'],missingEventSample:['這個事件時間沒有歷史紀錄。','No history was recorded at this event time.'],total:['總量','Total'],available:['可用','Free'],highestKnown:['已知最高','Highest known'],current:['最新','Latest'],recoveredValue:['恢復時','At recovery'],filtersCleared:['已清除程序篩選，顯示事件當時用量。','Process filters cleared for this event.']
 };
 const t = (key) => words[key]?.[state.language==='en'?1:0] ?? key;
 const time = (stamp,full=false) => finite(stamp) ? new Date(stamp*1000).toLocaleString(state.language,{...(full ? {month:'2-digit',day:'2-digit'}:{}),hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false}) : '—';
@@ -135,6 +136,11 @@ function syncLocation(push=false) {
   if(state.seconds!==3600)p.set('seconds',state.seconds);
   if(state.at!==null){p.set('at',state.at);if(state.historyUntil!==null)p.set('until',state.historyUntil);}
   if(state.selectedGpu!==null)p.set('gpu_index',state.selectedGpu);
+  if(state.view==='events'){
+    p.set('event_host',state.eventHost||'*');
+    for(const [id,key] of [['event-search','q'],['event-since','from'],['event-until','to']])if($('#'+id).value)p.set(key,$('#'+id).value);
+    if($('#active-events').checked)p.set('active','1');
+  }
   const target=location.pathname+(p.size?'?'+p.toString():'');
   if(target!==location.pathname+location.search)history[push?'pushState':'replaceState'](null,'',target);
 }
@@ -143,6 +149,13 @@ async function restoreLocation() {
   try{
     await switchHost(route.host,{at:route.at,until:route.until});
     if(route.at!==null)await selectSample(historyIndex(state.series,route.at,route.metric),route.at,{metric:route.metric,gpuIndex:route.gpuIndex});
+    if(route.view==='events'){
+      const p=new URLSearchParams(location.search),host=p.get('event_host');
+      state.eventHost=host==='*'?'':host??route.host;
+      $('#event-search').value=p.get('q')||'';$('#event-since').value=p.get('from')||'';$('#event-until').value=p.get('to')||'';
+      $('#active-events').checked=p.get('active')==='1';
+      await loadEvents();
+    }
     showView(route.view);
   }finally{state.routeRestoring=false;syncLocation();}
 }
@@ -166,6 +179,7 @@ function language() {
   $('#mobile-host').setAttribute('aria-label',t('hosts')); $('#refresh').setAttribute('aria-label',t('refresh'));
   $('#add-host').setAttribute('aria-label',t('addHost')); $$('.close-dialog').filter(el=>el.classList.contains('icon-button')).forEach(el=>el.setAttribute('aria-label',t('close')));
   $$('[name^=threshold_]').forEach(el=>el.placeholder=t('disabled'));
+  $('#event-search').placeholder=t('eventSearch');$('#event-search').setAttribute('aria-label',t('eventSearch'));
   $('#timeline').setAttribute('aria-label',t('sample')); $('#history-chart').setAttribute('aria-label',t('history'));
 }
 function metrics(snapshot) {
@@ -362,7 +376,7 @@ function detail(pid) {
 }
 function eventTitle(event) {const resource=event.rule.startsWith('gpu')?'GPU '+(event.context?.index??''):['total','system','host'].includes(event.resource)?'':event.resource;return words[event.rule]?`${t(event.rule)}${resource?' · '+resource:''}`:event.title;}
 function renderEvents() {
-  const active=state.events.filter(e=>e.status==='active'&&!e.acknowledged).length;
+  const active=state.activeUnread;
   $('#event-count').textContent=active;$('#event-count').hidden=!active;
   const hostNames=new Map([...state.events.map(e=>[e.host_id,e.host_id]),...state.hosts.map(h=>[h.id,h.name])]);
   const scope=$('#event-host'),options=`<option value="">${t('allHosts')}</option>`+[...hostNames].map(([id,name])=>`<option value="${esc(id)}">${esc(name)}</option>`).join('');
@@ -372,21 +386,59 @@ function renderEvents() {
   $('#events-list').innerHTML=rows.length?rows.map(e=>{
     const ctx=e.context||{}, processes=ctx.processes||ctx.top_processes||[], culprit=processes[0]||ctx.process||null;
     const detail=ctx.error||(culprit?`${culprit.name||''} · PID ${culprit.pid}${finite(culprit.cpu)?' · CPU '+pct(culprit.cpu)+'%':''} · ${e.rule.startsWith('gpu')?'VRAM':'RAM'} ${size(culprit.memory)}`:'');
-    return `<article class="panel event-card ${e.status} ${e.severity}"><span class="dot"></span><div><div class="event-title">${esc(eventTitle(e))}</div><div class="event-meta"><span>${esc(state.hosts.find(h=>h.id===e.host_id)?.name||e.host_id)}</span><span>${time(e.started_at,true)}</span><span>${t(e.status)}</span>${finite(e.value)&&e.rule!=='host_offline'?`<span>${t('peak')} ${pct(e.peak_value??e.value)}${e.rule==='gpu_temperature'?' °C':'%'} · ${t(e.status==='resolved'?'recoveredValue':'current')} ${pct(e.value)}${e.rule==='gpu_temperature'?' °C':'%'} · ${t('threshold')} ${pct(e.threshold)}</span>`:''}${e.acknowledged?`<span>${t('acked')}</span>`:''}</div>${detail?`<div class="event-context">${esc(detail)}</div>`:''}</div><div class="event-actions"><button class="text-button" data-inspect-event="${e.id}">${t('viewSample')}</button>${!e.acknowledged?`<button class="text-button" data-ack="${e.id}">${t('ack')}</button>`:''}</div></article>`;
+    return `<article class="panel event-card ${e.status} ${e.severity}"><label class="event-marker"><input type="checkbox" data-select-event="${e.id}" aria-label="${esc(eventTitle(e)+' · '+time(e.started_at,true))}" ${eventSelection.has(e.id)?'checked':''} ${e.acknowledged?'disabled':''}><span class="dot"></span></label><div><div class="event-title">${esc(eventTitle(e))}</div><div class="event-meta"><span>${esc(state.hosts.find(h=>h.id===e.host_id)?.name||e.host_id)}</span><span>${time(e.started_at,true)}</span><span>${t(e.status)}</span>${finite(e.value)&&e.rule!=='host_offline'?`<span>${t('peak')} ${pct(e.peak_value??e.value)}${e.rule==='gpu_temperature'?' °C':'%'} · ${t(e.status==='resolved'?'recoveredValue':'current')} ${pct(e.value)}${e.rule==='gpu_temperature'?' °C':'%'} · ${t('threshold')} ${pct(e.threshold)}</span>`:''}${e.acknowledged?`<span>${t('acked')}</span>`:''}</div>${detail?`<div class="event-context">${esc(detail)}</div>`:''}</div><div class="event-actions"><button class="text-button" data-inspect-event="${e.id}">${t('viewSample')}</button>${!e.acknowledged?`<button class="text-button" data-ack="${e.id}">${t('ack')}</button>`:''}</div></article>`;
   }).join(''):`<div class="panel empty-state">${t('noEvents')}</div>`;
+  updateEventSelection();
+  $('#events-result-count').textContent=state.eventTotal?`${state.eventOffset+1}–${state.eventOffset+rows.length} / ${state.eventTotal}`:'0';
+  $('#events-previous').disabled=state.eventOffset===0;
+  $('#events-next').disabled=state.eventOffset+state.events.length>=state.eventTotal;
 }
-async function loadEvents(){const data=await api('/api/events');state.events=data.events;renderEvents();}
+function updateEventSelection() {
+  const available=state.events.filter(e=>!e.acknowledged),ids=new Set(available.map(e=>e.id));
+  for(const id of eventSelection)if(!ids.has(id))eventSelection.delete(id);
+  $('#select-events').disabled=!available.length;
+  $('#select-events').textContent=eventSelection.size&&eventSelection.size===available.length?t('clearSelection'):t('selectAll');
+  $('#ack-events').disabled=!eventSelection.size;
+  $('#ack-events').textContent=t('ack')+(eventSelection.size?' ('+eventSelection.size+')':'');
+}
+function eventParameters() {
+  const p=new URLSearchParams({limit:100,offset:state.eventOffset});
+  if(state.eventHost)p.set('host',state.eventHost);
+  const q=$('#event-search').value.trim();if(q)p.set('q',q);
+  const since=$('#event-since').value,until=$('#event-until').value;
+  $('#event-until').setCustomValidity(since&&until&&until<since?t('dateOrder'):'');
+  if(!$('#event-until').reportValidity())return null;
+  if(since)p.set('since',new Date(since+'T00:00:00').getTime()/1000);
+  if(until)p.set('until',new Date(until+'T23:59:59.999').getTime()/1000);
+  if($('#active-events').checked)p.set('active','1');
+  return p;
+}
+async function loadEvents() {
+  const parameters=eventParameters();if(parameters===null)return;
+  const request=++state.eventRequest;$('#events-list').setAttribute('aria-busy','true');
+  try{
+    const data=await api('/api/events?'+parameters);
+    if(request!==state.eventRequest)return;
+    state.events=data.events;state.eventTotal=data.total??data.events.length;
+    state.activeUnread=data.active_unread??data.events.filter(e=>e.status==='active'&&!e.acknowledged).length;
+    if(state.eventOffset>=state.eventTotal&&state.eventOffset>0){state.eventOffset=Math.max(0,Math.floor((state.eventTotal-1)/100)*100);return loadEvents();}
+    renderEvents();
+  }finally{if(request===state.eventRequest)$('#events-list').setAttribute('aria-busy','false');}
+}
+function changeEventFilters() {
+  state.eventOffset=0;eventSelection.clear();syncLocation();loadEvents().catch(e=>banner(e.message));
+}
 async function loadSettings(){state.settings=await api('/api/settings');state.language=state.settings.language;language();fillSettings();renderConfiguredHosts();}
 function fillSettings(){const form=$('#settings-form');for(const element of form.elements){if(!element.name)continue;const value=element.name.startsWith('threshold_')?state.settings.thresholds[element.name.slice(10)]:state.settings[element.name];if(element.type==='checkbox')element.checked=Boolean(value);else element.value=value??'';}state.settingsBaseline=readSettingsValues(form);}
 function renderConfiguredHosts(){const hosts=state.settings?.fleet||[];$('#configured-hosts').innerHTML=hosts.length?hosts.map(h=>`<div class="configured-host"><div><strong>${esc(h.name)}</strong><code>${esc(h.target)}</code></div><div class="configured-actions"><button class="text-button" data-connect-host="${esc(h.id)}">${t('connectionDetails')}</button><button class="text-button" data-edit-host="${esc(h.id)}">${t('edit')}</button><button class="text-button danger-button" data-remove-host="${esc(h.id)}">${t('remove')}</button></div></div>`).join(''):`<div class="empty-state">${t('noHosts')}</div>`;}
 function hostDialog(id=null){const host=state.settings?.fleet.find(h=>h.id===id);const form=$('#host-form');form.reset();form.elements.id.value=id||'';for(const key of ['name','target','command'])if(host)form.elements[key].value=host[key];$('#host-advanced').open=Boolean(host&&host.command!=='vital --agent --interval 2');$('#host-dialog-title').textContent=t(id?'editHost':'addHost');$('#host-error').textContent='';$('#host-dialog').showModal();}
 function showView(view){state.view=view;syncLocation(true);renderBanner();renderHosts();$$('.view').forEach(el=>el.hidden=el.id!=='view-'+view);$$('[data-view]').forEach(el=>el.classList.toggle('active',el.dataset.view===view));if(view==='monitor')renderHistory();if(view==='settings')loadSettings().catch(e=>banner(e.message));if(view==='events')loadEvents().catch(e=>banner(e.message));}
 async function switchHost(id,{at=null,until=null}={}){
-  clearTimeout(timelineTimer);banner('');banner('','history');selection.cancel();state.host=id;state.eventHost=id;renderEvents();const generation=++state.generation;
+  clearTimeout(timelineTimer);banner('');banner('','history');selection.cancel();state.host=id;state.eventHost=id;state.eventOffset=0;eventSelection.clear();renderEvents();const generation=++state.generation;
   state.at=null;state.selected=null;state.selectedGpu=null;state.live=null;state.offset=0;state.series=[];state.range=null;
   state.historyUntil=until??(at===null?null:Math.min(Date.now()/1000,at+state.seconds/2));
   renderSelectedSummary();renderResources(null);renderProcesses({rows:[],total:0,timestamp:null});renderHistory();renderHosts();
-  await Promise.all([loadState(),loadHistory(),loadProcesses()]);
+  await Promise.all([loadState(),loadHistory(),loadProcesses(),loadEvents()]);
   if(generation===state.generation)syncLocation();
   return generation===state.generation;
 }
@@ -402,7 +454,7 @@ document.addEventListener('click', async(event)=>{
       else{state.metric=metric;if(state.pendingSelection?.live)state.pendingSelection.metric=metric;metrics(state.live);renderHistory();$('#process-sort').value=metricProcessSort(metric);state.offset=0;updateProcessResource();await loadProcesses();syncLocation();}
     }
     if(target.dataset.seconds){const {at}=selectionTarget(state);state.seconds=Number(target.dataset.seconds);state.historyUntil=at===null?null:Math.min(Date.now()/1000,at+state.seconds/2);$$('[data-seconds]').forEach(el=>el.classList.toggle('active',el===target));await loadHistory();syncLocation();}
-    if(target.dataset.ack){await api(`/api/events/${target.dataset.ack}/ack`,{});await loadEvents();}
+    if(target.dataset.ack){await api(`/api/events/${target.dataset.ack}/ack`,{});eventSelection.delete(Number(target.dataset.ack));await loadEvents();}
     if(target.dataset.inspectEvent){const e=state.events.find(e=>e.id===Number(target.dataset.inspectEvent));if(e)await inspectEvent(e);}
     if(target.dataset.connectHost){await switchHost(target.dataset.connectHost);showView('monitor');}
     if(target.dataset.editHost)hostDialog(target.dataset.editHost);
@@ -419,8 +471,25 @@ $('#next').addEventListener('click',()=>{state.offset+=25;loadProcesses().catch(
 let searchTimer;
 $('#process-search').addEventListener('input',()=>{clearTimeout(searchTimer);state.offset=0;searchTimer=setTimeout(()=>loadProcesses().catch(e=>banner(e.message)),180);});
 for(const id of ['process-sort','gpu-only'])$('#'+id).addEventListener('change',()=>{state.offset=0;loadProcesses().catch(e=>banner(e.message));});
-$('#active-events').addEventListener('change',renderEvents);
-$('#event-host').addEventListener('change',()=>{state.eventHost=$('#event-host').value;renderEvents();});
+$('#active-events').addEventListener('change',changeEventFilters);
+$('#event-host').addEventListener('change',()=>{state.eventHost=$('#event-host').value;changeEventFilters();});
+let eventSearchTimer;
+$('#event-search').addEventListener('input',()=>{clearTimeout(eventSearchTimer);eventSearchTimer=setTimeout(changeEventFilters,180);});
+for(const id of ['event-since','event-until'])$('#'+id).addEventListener('change',changeEventFilters);
+$('#events-previous').addEventListener('click',()=>{state.eventOffset=Math.max(0,state.eventOffset-100);eventSelection.clear();loadEvents().catch(e=>banner(e.message));});
+$('#events-next').addEventListener('click',()=>{state.eventOffset+=100;eventSelection.clear();loadEvents().catch(e=>banner(e.message));});
+$('#events-list').addEventListener('change',event=>{const box=event.target.closest('[data-select-event]');if(!box)return;const id=Number(box.dataset.selectEvent);if(box.checked)eventSelection.add(id);else eventSelection.delete(id);updateEventSelection();});
+$('#select-events').addEventListener('click',()=>{
+  const available=state.events.filter(e=>!e.acknowledged);
+  if(eventSelection.size===available.length)eventSelection.clear();else for(const event of available)eventSelection.add(event.id);
+  renderEvents();
+});
+$('#ack-events').addEventListener('click',async()=>{
+  $('#ack-events').disabled=true;
+  try{for(const id of [...eventSelection]){await api('/api/events/'+id+'/ack',{});eventSelection.delete(id);}}
+  catch(error){banner(error.message);}
+  finally{await loadEvents().catch(e=>banner(e.message));}
+});
 $('#device-filter').addEventListener('click',()=>{state.selectedGpu=null;state.offset=0;renderResources(state.selected||state.live);renderSelectedSummary();syncLocation();loadProcesses().catch(e=>banner(e.message));});
 $('#add-host').addEventListener('click',()=>hostDialog());$('#settings-add-host').addEventListener('click',()=>hostDialog());
 $('#copy-command').addEventListener('click',async()=>{try{await navigator.clipboard.writeText($('#detail-command').textContent);$('#copy-result').textContent=t('copied');}catch{const selection=getSelection(),range=document.createRange();range.selectNodeContents($('#detail-command'));selection.removeAllRanges();selection.addRange(range);$('#copy-result').textContent=t('copyManual');}});
