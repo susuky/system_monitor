@@ -379,12 +379,14 @@ class MonitoringSession:
         path: str | Path | None = None,
     ) -> None:
         from .alerts import AlertEngine
+        from .notifications import NotificationDelivery
 
         self.settings = validate_settings(settings if settings is not None else load_settings())
         self._owns_store = store is None
         self.store = store if store is not None else HistoryStore(path, self.settings["retention_days"])
         self._lock = threading.RLock()
         self.alerts = AlertEngine(self.store, self.settings)
+        self.notifications = NotificationDelivery(self.settings)
 
     def configure(self, settings: dict[str, Any]) -> None:
         with self._lock:
@@ -393,6 +395,7 @@ class MonitoringSession:
             self.settings = validate_settings({**self.settings, **settings, "thresholds": thresholds})
             self.store.retention_days = self.settings["retention_days"]
             self.alerts.configure(self.settings)
+            self.notifications.configure(self.settings)
             if self.settings["retention_days"] < previous_retention:
                 self.store.prune()
 
@@ -409,14 +412,18 @@ class MonitoringSession:
             if self.settings["history_enabled"] and (events or self.alerts.sample_required):
                 # Preserve the exact sample a user will open from an event, even between scheduled records.
                 self.store.record(snapshot, host_id)
+            self.notifications.publish(events)
             return events
 
     def host_status(self, host_id: str, online: bool, error: str = "") -> list[dict[str, Any]]:
         with self._lock:
             if not self.settings["alerts_enabled"]:
                 return []
-            return self.alerts.host_status(host_id, online, error)
+            events = self.alerts.host_status(host_id, online, error)
+            self.notifications.publish(events)
+            return events
 
     def close(self) -> None:
+        self.notifications.close()
         if self._owns_store:
             self.store.close()

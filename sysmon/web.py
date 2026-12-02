@@ -19,6 +19,7 @@ from urllib.parse import parse_qs, urlsplit
 from .collector import Collector
 from .fleet import Fleet, validate_host
 from .history import MonitoringSession
+from .notifications import NotificationError
 from .settings import SettingsWatcher, load_settings, save_settings
 
 ASSETS = Path(__file__).with_name("web_assets")
@@ -144,6 +145,7 @@ class MonitorController:
                 "gpu": max(gpu_values, default=None), "gpu_count": len(sample.get("gpus", []))})
         return {"hosts": host_rows, "host": host_id, "snapshot": snapshot,
                 "storage_error": self._storage_error, "server_time": time.time(),
+                "notifications": self.session.notifications.status(),
                 "language": self.settings.get("language", "zh-TW"),
                 "recording": bool(self.settings.get("history_enabled", True))}
 
@@ -356,6 +358,8 @@ def make_server(controller: MonitorController, host: str = "127.0.0.1", port: in
                         limit=self._integer(query, "limit", 100, 1, 1000),
                         offset=self._integer(query, "offset", 0, 0, 2**63 - 1),
                     ))
+                elif path == "/api/notifications":
+                    self.json(controller.session.notifications.status())
                 elif path == "/api/settings":
                     self.json(controller.settings)
                 elif path in ("/", "/index.html", "/app.js", "/styles.css", "/icon.svg"):
@@ -390,12 +394,16 @@ def make_server(controller: MonitorController, host: str = "127.0.0.1", port: in
                 path, _ = self._query()
                 if path == "/api/settings":
                     self.json(controller.update_settings(body))
+                elif path == "/api/notifications/test":
+                    self.json(controller.session.notifications.test())
                 elif path.startswith("/api/events/") and path.endswith("/ack"):
                     event_id = int(path.split("/")[3])
                     success = controller.acknowledge(event_id)
                     self.json({"acknowledged": success}, 200 if success else 404)
                 else:
                     self.json({"error": "Not found"}, 404)
+            except NotificationError as error:
+                self.json({"error": str(error), "notifications": controller.session.notifications.status()}, 502)
             except (ValueError, TypeError) as error:
                 self.json({"error": str(error)}, 400)
             except (OSError, sqlite3.Error) as error:

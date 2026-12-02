@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import tempfile
 from typing import Any
+from urllib.parse import urlsplit
 
 
 LANGUAGES = ("en", "zh-TW")
@@ -23,6 +24,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "alerts_enabled": True,
     "alert_duration": 30.0,
     "gpu_idle_duration": 300.0,
+    "notification_webhook_url": "",
+    "notification_webhook_format": "json",
     "thresholds": {
         "cpu": 95.0, "memory": 90.0, "gpu_memory": 95.0,
         "gpu_temperature": 85.0, "disk": 90.0, "gpu_idle": 5.0,
@@ -122,6 +125,23 @@ def validate_settings(values: dict[str, Any]) -> dict[str, Any]:
     for key in ("history_enabled", "alerts_enabled"):
         if not isinstance(result[key], bool):
             raise ValueError(f"{key} must be true or false")
+    url = result["notification_webhook_url"]
+    if not isinstance(url, str):
+        raise ValueError("Webhook URL must be a string")
+    url = url.strip()
+    if url:
+        try:
+            parsed = urlsplit(url)
+            valid = (parsed.scheme in ("http", "https") and bool(parsed.hostname)
+                     and not any(char.isspace() or ord(char) < 32 for char in url))
+            parsed.port
+        except ValueError:
+            valid = False
+        if not valid:
+            raise ValueError("Webhook URL must be a complete http:// or https:// address")
+    result["notification_webhook_url"] = url
+    if result["notification_webhook_format"] not in ("json", "slack", "discord"):
+        raise ValueError("Webhook format must be json, slack or discord")
     ranges = {
         "interval": (0.2, 3600), "history_interval": (0.2, 3600),
         "retention_days": (1, 365), "alert_duration": (0, 86400),
