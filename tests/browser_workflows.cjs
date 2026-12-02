@@ -139,7 +139,7 @@ class Protocol {
       return result.result.value;
     };
     const state = async () => {
-      lastState = await evaluate("(() => { const q=s=>document.querySelector(s), text=s=>q(s)?.textContent.trim()||''; return {host:text('#host-title'),hostId:q('#mobile-host')?.value,status:text('#connection-status'),statusClass:q('#connection-status')?.className,context:text('#host-context'),contextHidden:q('#host-context')?.hidden,metric:q('#chart-legend .active')?.dataset.metric,metrics:text('#metrics'),vram:text('#metrics [data-metric=gpu_memory]'),gpuDetails:text('#gpu-cards'),search:q('#process-search')?.value,gpuOnly:q('#gpu-only')?.checked,rows:[...document.querySelectorAll('#process-rows [data-process]')].map(r=>({pid:Number(r.dataset.process),text:r.textContent.trim()})),count:Number(text('#process-count')),timeline:Number(q('#timeline')?.value),timelineMin:Number(q('#timeline')?.min),timelineMax:Number(q('#timeline')?.max),timelineText:q('#timeline')?.getAttribute('aria-valuetext'),summary:q('#selected-summary')?.hidden?'':text('#selected-summary'),summaryHidden:q('#selected-summary')?.hidden,busy:q('#view-monitor')?.getAttribute('aria-busy')==='true',error:q('#error-banner')?.hidden?'':text('#error-banner'),width:innerWidth,scrollWidth:document.documentElement.scrollWidth,clientWidth:document.documentElement.clientWidth,view:[...document.querySelectorAll('.view')].find(e=>!e.hidden)?.id,detail:q('#process-dialog')?.open?text('#process-dialog'):'',events:text('#events-list')}; })()");
+      lastState = await evaluate("(() => { const q=s=>document.querySelector(s), text=s=>q(s)?.textContent.trim()||''; return {host:text('#host-title'),hostId:q('#mobile-host')?.value,status:text('#connection-status'),statusClass:q('#connection-status')?.className,context:text('#host-context'),contextHidden:q('#host-context')?.hidden,metric:q('#chart-legend .active')?.dataset.metric,metrics:text('#metrics'),vram:text('#metrics [data-metric=gpu_memory]'),gpuDetails:text('#gpu-cards'),search:q('#process-search')?.value,gpuOnly:q('#gpu-only')?.checked,rows:[...document.querySelectorAll('#process-rows [data-process]')].map(r=>({pid:Number(r.dataset.process),text:r.textContent.trim()})),count:Number(text('#process-count')),timeline:Number(q('#timeline')?.value),timelineMin:Number(q('#timeline')?.min),timelineMax:Number(q('#timeline')?.max),timelineText:q('#timeline')?.getAttribute('aria-valuetext'),summary:q('#selected-summary')?.hidden?'':text('#selected-summary'),summaryHidden:q('#selected-summary')?.hidden,busy:q('#view-monitor')?.getAttribute('aria-busy')==='true',error:q('#error-banner')?.hidden?'':text('#error-banner'),width:innerWidth,scrollWidth:document.documentElement.scrollWidth,clientWidth:document.documentElement.clientWidth,view:[...document.querySelectorAll('.view')].find(e=>!e.hidden)?.id,detail:q('#process-dialog')?.open?text('#process-dialog'):'',events:text('#events-list'),eventsBusy:q('#events-list')?.getAttribute('aria-busy')==='true'}; })()");
       return lastState;
     };
     const waitState = (predicate, label) => eventually(async () => {
@@ -200,7 +200,7 @@ class Protocol {
 
     await command('Page.navigate', {url:config.url});
     if(config.demo){
-      const sample=await waitState(s=>s.hostId.startsWith('demo:')&&s.rows.length>0,'demo sample');
+      const sample=await waitState(s=>s.hostId?.startsWith('demo:')&&s.rows.length>0,'demo sample');
       await tap('[data-view=events]');
       await waitState(s=>s.view==='view-events','demo events view');
       const data=await evaluate("fetch('/api/events').then(r=>r.json())");
@@ -335,8 +335,7 @@ class Protocol {
     const remote = await waitState(s => s.hostId==='lab-node' && /offline/.test(s.statusClass) && !s.busy, 'offline host selection');
     assert.equal(remote.count, 0, 'Offline live view has no stale process rows');
     await tap('[data-view=events]');
-    await waitState(s => s.view==='view-events', 'offline incident list');
-    const eventScope=await state();
+    const eventScope=await waitState(s => s.view==='view-events' && !s.eventsBusy && s.events.includes('lab-node'), 'offline incident list');
     assert.match(eventScope.events,/lab-node/);
     assert.doesNotMatch(eventScope.events,/ai-workstation|empty-node/, 'A host switch scopes the event list');
     const offline = events.find(e => e.rule==='host_offline' && e.host_id==='lab-node');
