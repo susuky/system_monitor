@@ -24,6 +24,8 @@ Vital 在終端機與桌面／手機網頁監控 Windows、Linux 主機。即時
 
 [安裝 Vital](#安裝與使用) 後執行 `vital`，Windows 也可直接雙擊打包好的 `vital.exe`。按 `F2` 開啟工具選單、`w` 開啟網頁、`h` 回看歷史、`a` 查看事件。預設畫面每秒更新，歷史每五秒記錄一次，保留七天。
 
+按 `w` 或執行 `vital --web` 後，開啟本機網頁 [http://127.0.0.1:8765](http://127.0.0.1:8765)。若要從手機或其他電腦查看，請參考 [Tailscale 與 SSH 連線](#從手機或另一台電腦開啟)。
+
 網頁監控在終端介面關閉後仍持續取樣；只需背景記錄時可執行 `vital --record`。程式與自動化工具可透過 `vital --json` 取得快照，或以 `vital --agent --interval 2` 持續接收 NDJSON 串流。
 
 本 repo 公開供閱覽與評估，使用及商業授權條件見 [LICENSE](LICENSE)。
@@ -305,6 +307,30 @@ Agent 會持續輸出每行一筆的 JSON 快照。網頁按主機分開記錄�
 
 ### 從手機或另一台電腦開啟
 
+#### Tailscale（直接透過瀏覽器連線）
+
+將監控主機與手機或電腦連到同一個 tailnet，在監控主機上指定 Tailscale IPv4 位址啟動 Vital：
+
+Linux / WSL2（該環境已安裝並連線 Tailscale）：
+
+```bash
+vital --web --host "$(tailscale ip -4)" --port 8765
+```
+
+Windows（PowerShell）：
+
+```powershell
+vital --web --host (tailscale ip -4) --port 8765
+```
+
+使用 Windows 獨立執行檔時，將 `vital` 換成 `.\vital.exe`。
+
+在連線裝置開啟 `http://<Tailscale-IP>:8765`。啟用 MagicDNS 後，也可以直接使用 `http://<主機名稱>:8765`。在監控主機執行 `tailscale ip -4` 即可取得 IP。
+
+指定 Tailscale 位址後，監控主機本身也使用相同網址。此方式改用手動啟動網頁服務，每台主機使用一個 Dashboard 採集程序，避免重複記錄。網頁未內建登入驗證，且可修改設定，請綁定在受信任的私有網路。
+
+#### SSH 連接埠轉送
+
 在監控主機執行 `vital --web`，用既有 SSH 連線轉送其 loopback 連接埠：
 
 ```bash
@@ -317,6 +343,7 @@ ssh -N -L 8765:127.0.0.1:8765 user@monitor-host
 
 | 現象 | 處理方式 |
 | --- | --- |
+| Tailscale 連線遭拒 | 確認 Vital 已使用 `--host` 監聽主機的 Tailscale IP、兩台裝置已連上 tailnet，且 Tailscale 存取規則與主機防火牆允許 TCP 8765。 |
 | 網頁開不起來 | 查看歷史資料庫旁的 `web.log`。若設定的埠已被占用，可透過 `--web --port PORT` 改用未占用的埠。 |
 | SSH 主機顯示離線 | 執行 `ssh -o BatchMode=yes user@gpu-server vital --version` 測試，依介面顯示的 SSH 錯誤與遠端 Agent 路徑排查。既有歷史仍可查閱。 |
 | Windows 逐程序顯存為 `—` | NVIDIA 驅動未提供逐程序數值，可查看整卡顯存與程序指令；缺失值在 JSON 中維持 `null`。 |

@@ -24,6 +24,8 @@ Vital tracks Windows and Linux machines in a terminal and a responsive web dashb
 
 After [installing Vital](#getting-started), run `vital` (or double-click the built `vital.exe` on Windows). Press `F2` for tools, `w` for the browser dashboard, `h` for history, and `a` for events. The display updates every second by default; history records every five seconds and retains seven days.
 
+Open the local dashboard at [http://127.0.0.1:8765](http://127.0.0.1:8765) after pressing `w` or running `vital --web`. For access from another computer or phone, see [Tailscale and SSH access](#open-the-dashboard-from-a-phone-or-another-computer).
+
 The browser dashboard keeps collecting after the terminal closes. For a dedicated recorder without an interface, run `vital --record`. Use `vital --json` for scripts, or `vital --agent --interval 2` for an ongoing NDJSON stream.
 
 Vital is publicly viewable for evaluation. See [LICENSE](LICENSE) for usage and commercial licensing terms.
@@ -305,6 +307,30 @@ The agent continuously emits one JSON snapshot per line. The dashboard records e
 
 ### Open the Dashboard from a Phone or Another Computer
 
+#### Tailscale (direct browser access)
+
+Connect the monitoring host and your phone or computer to the same tailnet. On the monitoring host, start Vital with its Tailscale IPv4 address as the listener:
+
+Linux / WSL2 (with Tailscale available in that environment):
+
+```bash
+vital --web --host "$(tailscale ip -4)" --port 8765
+```
+
+Windows (PowerShell):
+
+```powershell
+vital --web --host (tailscale ip -4) --port 8765
+```
+
+For the standalone Windows build, replace `vital` with `.\vital.exe`.
+
+Open `http://<tailscale-ip>:8765` on the connecting device. With MagicDNS enabled, `http://<machine-name>:8765` works as well. Run `tailscale ip -4` on the monitoring host to get the address.
+
+Use that same URL on the monitoring host if Vital is bound to the Tailscale address. A manual launch replaces the loopback-only web launch for this workflow; use one dashboard collector per host to avoid redundant recording. The dashboard has no built-in login and permits settings changes, so bind it to a trusted private network.
+
+#### SSH port forwarding
+
 Run `vital --web` on the monitoring host and forward its loopback port through your existing SSH connection:
 
 ```bash
@@ -317,6 +343,7 @@ Then open [http://127.0.0.1:8765](http://127.0.0.1:8765) on the connecting devic
 
 | Symptom | Action |
 | --- | --- |
+| Tailscale connection refused | Check that Vital was started with `--host` set to the monitoring host's Tailscale IP, that both devices are connected to the tailnet, and that its access rules and host firewall permit TCP port 8765. |
 | Web dashboard does not open | Check `web.log` next to the history database. If the configured port is occupied, choose an unused port with `--web --port PORT`. |
 | SSH host appears offline | Test `ssh -o BatchMode=yes user@gpu-server vital --version`. Check the displayed SSH error and the remote agent path. Existing recorded history remains accessible. |
 | Windows GPU process VRAM shows `—` | The NVIDIA driver has not supplied the per-process reading. Inspect the GPU's total VRAM and the process command; unavailable readings remain `null` in JSON. |
