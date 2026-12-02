@@ -11,13 +11,52 @@ class BrowserStateTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         setup = '''
 const assert=require('node:assert/strict');
-const {SnapshotSelection,eventInspection,readSettingsValues,settingsPatch}=require('./sysmon/web_assets/app.js');
+const {SnapshotSelection,eventInspection,readSettingsValues,settingsPatch,gpuMemoryPeak,historyIndexAt,historySegments,resetEventFilters}=require('./sysmon/web_assets/app.js');
 function deferred(){let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b});return{promise,resolve,reject};}
 (async()=>{
 '''
         result = subprocess.run([shutil.which("node"), "-e", setup + script + "\n})().catch(error=>{console.error(error);process.exitCode=1});"],
                                 cwd=root, capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_gpu_memory_summary_uses_same_device_and_preserves_missing_readings(self):
+        self.run_script('''
+const gpus=[
+{index:0,memory_used:23.8,memory_total:24},
+{index:1,memory_used:1,memory_total:48},
+{index:2,memory_used:null,memory_total:8},
+{index:3,memory_shared:true,memory_used:99,memory_total:100}
+];
+const peak=gpuMemoryPeak(gpus);
+assert.equal(peak.index,0);
+assert.equal(peak.used,23.8);assert.equal(peak.total,24);
+assert.ok(Math.abs(peak.value-99.1666667)<0.0001);
+assert.equal(gpuMemoryPeak([{index:0,memory_used:null,memory_total:24}]),null);
+assert.equal(gpuMemoryPeak([{index:0,memory_used:0,memory_total:24}]).value,0);
+''')
+
+    def test_sparse_history_retains_isolated_points_and_uses_peak_timestamps(self):
+        self.run_script('''
+const rows=[
+{timestamp:110,cpu_max:40,cpu_max_at:100},
+{timestamp:120,cpu_max:70,cpu_max_at:115},
+{timestamp:180,cpu_max:90,cpu_max_at:175},
+{timestamp:185,cpu_max:null,cpu:null},
+{timestamp:190,cpu_max:3,cpu_max_at:190}];
+assert.deepEqual(historySegments(rows,'cpu',20),[
+[{stamp:100,value:40},{stamp:115,value:70}],
+[{stamp:175,value:90}],[{stamp:190,value:3}]]);
+assert.equal(historyIndexAt(rows,'cpu',175),2);
+assert.equal(historyIndexAt(rows,'cpu',115),1);
+assert.equal(historyIndexAt([],'cpu',175),0);
+''')
+
+    def test_event_replay_removes_prior_process_filters(self):
+        self.run_script('''
+const search={value:'database'},gpuOnly={checked:true};
+resetEventFilters(search,gpuOnly);
+assert.equal(search.value,'');assert.equal(gpuOnly.checked,false);
+''')
 
     def test_settings_form_preserves_another_entry_points_changes(self):
         self.run_script('''

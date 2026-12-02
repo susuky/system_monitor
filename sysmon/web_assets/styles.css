@@ -7,3 +7,5 @@
 .event-card.active.critical .dot{background:var(--red)}
 
 .host-heading{flex-wrap:wrap}.status.historical{color:var(--blue);background:#1b2b40}#host-context{flex-basis:100%;color:var(--blue);font-size:11px;margin-top:-8px;font-variant-numeric:tabular-nums}.selection-loading .metric-grid,.selection-loading .detail-grid,.selection-loading .process-panel{opacity:.35;pointer-events:none}.event-actions .text-button{min-width:60px;min-height:40px}.record-dot.offline{background:var(--muted)}
+
+@media(max-width:760px){.metric-label{gap:4px;align-items:flex-start}.metric-detail{white-space:normal;overflow-wrap:anywhere}.chart text{font-size:11px}}

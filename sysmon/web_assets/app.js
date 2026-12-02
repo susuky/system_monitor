@@ -48,7 +48,39 @@ function settingsPatch(values,baseline) {
   if(Object.keys(thresholds).length)patch.thresholds=thresholds;
   return patch;
 }
-if(typeof module!=='undefined'&&module.exports)module.exports={SnapshotSelection,eventInspection,readSettingsValues,settingsPatch};
+function gpuMemoryPeak(gpus) {
+  let peak=null;
+  for(const gpu of gpus) {
+    if(gpu.memory_shared||!Number.isFinite(gpu.memory_used)||!Number.isFinite(gpu.memory_total)||gpu.memory_total<=0)continue;
+    const value=100*gpu.memory_used/gpu.memory_total;
+    if(!peak||value>peak.value)peak={index:gpu.index,value,used:gpu.memory_used,total:gpu.memory_total};
+  }
+  return peak;
+}
+function historyIndexAt(rows,metric,stamp) {
+  let nearest=0,distance=Infinity;
+  rows.forEach((row,index)=>{
+    const current=Math.abs((row[metric+'_max_at']??row.timestamp)-stamp);
+    if(current<distance){distance=current;nearest=index;}
+  });
+  return nearest;
+}
+function historySegments(rows,metric,gap) {
+  const segments=[];let current=[];
+  for(const row of rows) {
+    const value=row[metric+'_max']??row[metric],stamp=row[metric+'_max_at']??row.timestamp;
+    if(!Number.isFinite(value)||!Number.isFinite(stamp)){current=[];continue;}
+    if(!current.length||stamp-current[current.length-1].stamp>gap) {
+      current=[];segments.push(current);
+    }
+    current.push({stamp,value});
+  }
+  return segments;
+}
+function resetEventFilters(search,gpuOnly) {
+  search.value='';gpuOnly.checked=false;
+}
+if(typeof module!=='undefined'&&module.exports)module.exports={SnapshotSelection,eventInspection,readSettingsValues,settingsPatch,gpuMemoryPeak,historyIndexAt,historySegments,resetEventFilters};
 if(typeof document!=='undefined') {
 const $ = (selector) => document.querySelector(selector);
 const $$ = (selector) => [...document.querySelectorAll(selector)];
@@ -88,17 +120,17 @@ function language() {
 }
 function metrics(snapshot) {
   const sample=snapshot||{}, cpu=sample.cpu||{}, memory=sample.memory||{}, gpus=sample.gpus||[];
-  const gpu=max(gpus.map(g=>g.utilization)), vram=max(gpus.filter(g=>!g.memory_shared).map(g=>g.memory_total?100*(g.memory_used||0)/g.memory_total:null));
+  const gpu=max(gpus.map(g=>g.utilization)), vram=gpuMemoryPeak(gpus), busyGpu=gpus.find(g=>finite(g.utilization)&&g.utilization===gpu);
   const memoryGpu=gpus.filter(g=>!g.memory_shared);
-  const values=[['cpu',cpu.percent,`${cpu.logical??'—'} ${t('threads')} · ${finite(cpu.frequency_mhz)?(cpu.frequency_mhz/1000).toFixed(2)+' GHz':'—'}`],['memory',memory.percent,`${size(memory.used)} / ${size(memory.total)}`],['gpu',gpu,gpus.length?`${gpus.length} ${t('devices')} · ${pct(max(gpus.map(g=>g.temperature)))} °C`:t('noGPU')],['gpu_memory',vram,memoryGpu.length?`${size(sum(memoryGpu.map(g=>g.memory_used)))} / ${size(sum(memoryGpu.map(g=>g.memory_total)))}`:gpus.length?t('shared'):'—']];
-  $('#metrics').innerHTML=values.map(([key,value,detail])=>`<button class="metric ${key} ${key===state.metric?'selected':''}" data-metric="${key}" aria-pressed="${key===state.metric}"><span class="metric-label">${names[key]}<span>${state.at?t('history'):''}</span></span><div class="metric-number ${value>=95&&key!=='cpu'&&key!=='gpu'?'warning':''}">${pct(value)}<small>%</small></div><div class="metric-detail">${esc(detail)}</div><div class="metric-track"><span class="metric-fill" data-width="${Math.max(0,Math.min(100,value||0))}"></span></div></button>`).join('');
+  const values=[['cpu',cpu.percent,`${cpu.logical??'—'} ${t('threads')} · ${finite(cpu.frequency_mhz)?(cpu.frequency_mhz/1000).toFixed(2)+' GHz':'—'}`],['memory',memory.percent,`${size(memory.used)} / ${size(memory.total)}`],['gpu',gpu,busyGpu?`GPU ${busyGpu.index} · ${pct(busyGpu.temperature)} °C`:gpus.length?'—':t('noGPU')],['gpu_memory',vram?.value,vram?`${size(vram.used)} / ${size(vram.total)}`:memoryGpu.length?'—':gpus.length?t('shared'):'—']];
+  $('#metrics').innerHTML=values.map(([key,value,detail])=>`<button class="metric ${key} ${key===state.metric?'selected':''}" data-metric="${key}" aria-pressed="${key===state.metric}"><span class="metric-label">${names[key]}${key==='gpu_memory'&&vram?' · GPU '+vram.index:''}<span>${state.at?t('history'):''}</span></span><div class="metric-number ${value>=95&&key!=='cpu'&&key!=='gpu'?'warning':''}">${pct(value)}<small>%</small></div><div class="metric-detail">${esc(detail)}</div><div class="metric-track"><span class="metric-fill" data-width="${Math.max(0,Math.min(100,value||0))}"></span></div></button>`).join('');
   $$('.metric-fill').forEach(el=>el.style.width=el.dataset.width+'%');
 }
 function renderResources(snapshot) {
   metrics(snapshot);
   const sample=snapshot||{},gpus=sample.gpus||[];
   $('#gpu-count').textContent=gpus.length?`${gpus.length} ${t('devices')}`:'';
-  $('#gpu-cards').innerHTML=gpus.length?gpus.map(g=>`<div class="gpu-row"><div class="gpu-head"><div class="gpu-name"><span class="gpu-index">${g.index}</span>${esc(g.name)}</div><span class="gpu-percent">${pct(g.utilization)}<small>%</small></span></div><div class="gpu-meter"><span data-width="${g.memory_total?Math.min(100,100*(g.memory_used||0)/g.memory_total):0}"></span></div><div class="gpu-metadata"><span>${g.memory_shared?t('shared'):`VRAM ${size(g.memory_used)} / ${size(g.memory_total)}`}</span><span>${pct(g.temperature)} °C · ${pct(g.power_watts)} W</span></div></div>`).join(''):`<div class="empty-state">${t('noGPU')}</div>`;
+  $('#gpu-cards').innerHTML=gpus.length?gpus.map(g=>`<div class="gpu-row"><div class="gpu-head"><div class="gpu-name"><span class="gpu-index">${g.index}</span>${esc(g.name)}</div><span class="gpu-percent">${pct(g.utilization)}<small>%</small></span></div><div class="gpu-meter"><span data-width="${finite(g.memory_used)&&finite(g.memory_total)&&g.memory_total>0?Math.min(100,100*g.memory_used/g.memory_total):0}"></span></div><div class="gpu-metadata"><span>${g.memory_shared?t('shared'):`VRAM ${size(g.memory_used)} / ${size(g.memory_total)}`}</span><span>${pct(g.temperature)} °C · ${pct(g.power_watts)} W</span></div></div>`).join(''):`<div class="empty-state">${t('noGPU')}</div>`;
   $$('.gpu-meter span').forEach(el=>el.style.width=el.dataset.width+'%');
   const net=(sample.network||[]).filter(n=>n.up!==false), disks=sample.disk_throughput||{}, counters=[['receive',sum(net.map(n=>n.recv_rate))],['send',sum(net.map(n=>n.send_rate))],['read',disks.read_rate],['write',disks.write_rate]];
   $('#io-stats').innerHTML='<div class="io-counters">'+counters.map(([key,value])=>`<div class="io-counter"><span>${t(key)}</span><strong>${sample.timestamp?size(value):'—'}<small> /s</small></strong></div>`).join('')+'</div>'+(sample.disks||[]).slice(0,5).map(d=>`<div class="disk-row"><span class="disk-name" title="${esc(d.device)}">${esc(d.mountpoint||d.device)}</span><span class="disk-meter"><span data-width="${Math.min(100,d.percent||0)}"></span></span><span class="disk-size ${d.percent>=90?'warning':''}">${pct(d.percent)}% · ${size(d.free)}</span></div>`).join('');
@@ -123,26 +155,40 @@ function renderHistory() {
   $('#chart-legend').innerHTML=Object.entries(names).map(([key,label])=>`<button class="legend-button ${state.metric===key?'active':''}" data-metric="${key}" aria-pressed="${state.metric===key}"><span class="legend-swatch" data-color="${colors[key]}"></span>${label}</button>`).join('');
   $$('.legend-swatch').forEach(el=>el.style.background=el.dataset.color);
   const end=state.range?.until||Date.now()/1000;
-  const start=rows.length?Math.min(rows[0].timestamp,end-30):(state.range?.since||end-state.seconds);
+  const first=rows[0],firstPeaks=first?Object.keys(names).map(metric=>first[metric+'_max_at']).filter(finite):[];
+  const start=rows.length?Math.min(first.timestamp,...firstPeaks,end-30):(state.range?.since||end-state.seconds);
   state.chartStart=start; state.chartEnd=end;
-  const ceiling=state.metric==='temperature'?120:100;
-  const x=(stamp)=>36+950*(stamp-start)/(end-start), y=(value)=>192-172*Math.max(0,Math.min(ceiling,value))/ceiling;
-  let svg='<svg viewBox="0 0 1000 210" preserveAspectRatio="none" aria-hidden="true">';
-  for(const n of [0,ceiling*.25,ceiling*.5,ceiling*.75,ceiling]) svg+=`<line class="gridline" x1="36" y1="${y(n)}" x2="986" y2="${y(n)}"/><text x="0" y="${y(n)+4}">${n}</text>`;
-  for(const metric of Object.keys(names)) {
-    let path='', previous=null;
-    const gap=Math.max((end-start)/360*3,(state.settings?.history_interval||5)*3);
-    for(const row of rows){const value=row[metric+'_max']??row[metric];if(!finite(value)){previous=null;continue;}path+=`${previous!==null&&row.timestamp-previous<=gap?'L':'M'}${x(row.timestamp).toFixed(2)},${y(value).toFixed(2)} `;previous=row.timestamp;}
-    if(path)svg+=`<path d="${path}" fill="none" stroke="${colors[metric]}" stroke-width="${state.metric===metric?2.3:1.3}" opacity="${state.metric===metric?1:.35}" vector-effect="non-scaling-stroke"/>`;
-    if(rows.length===1&&finite(rows[0][metric]))svg+=`<circle cx="${x(rows[0].timestamp)}" cy="${y(rows[0][metric])}" r="3" fill="${colors[metric]}"/>`;
+  const chart=$('#history-chart'),style=getComputedStyle(chart);
+  const width=Math.max(230,chart.clientWidth-parseFloat(style.paddingLeft)-parseFloat(style.paddingRight)||1000);
+  const height=chart.clientHeight||210,temperature=state.metric==='temperature',ceiling=temperature?120:100;
+  const left=temperature?43:36,right=width-12,top=12,bottom=height-18;
+  state.chartPlot={width,left,right};
+  const x=stamp=>left+(right-left)*(stamp-start)/(end-start);
+  const y=value=>bottom-(bottom-top)*Math.max(0,Math.min(ceiling,value))/ceiling;
+  let svg=`<svg viewBox="0 0 ${width} ${height}" aria-hidden="true">`;
+  for(const n of [0,ceiling*.25,ceiling*.5,ceiling*.75,ceiling])
+    svg+=`<line class="gridline" x1="${left}" y1="${y(n)}" x2="${right}" y2="${y(n)}"/><text x="0" y="${y(n)+4}">${n}${temperature?'°C':'%'}</text>`;
+  const displayed=temperature?['temperature']:Object.keys(names).filter(metric=>metric!=='temperature');
+  const bucketWidth=state.range?(state.range.until-state.range.since)/360:0;
+  const gap=Math.max(bucketWidth*3,(state.settings?.history_interval||5)*3);
+  for(const metric of displayed) {
+    const opacity=state.metric===metric?1:.35;
+    for(const segment of historySegments(rows,metric,gap)){
+      if(segment.length===1){
+        const point=segment[0];svg+=`<circle cx="${x(point.stamp)}" cy="${y(point.value)}" r="2.5" fill="${colors[metric]}" opacity="${opacity}"/>`;
+      }else{
+        const path=segment.map((point,i)=>`${i?'L':'M'}${x(point.stamp).toFixed(2)},${y(point.value).toFixed(2)}`).join(' ');
+        svg+=`<path d="${path}" fill="none" stroke="${colors[metric]}" stroke-width="${state.metric===metric?2.3:1.3}" opacity="${opacity}"/>`;
+      }
+    }
   }
-  if(state.at){const selectedX=x(state.at);if(selectedX>=36&&selectedX<=986)svg+=`<line x1="${selectedX}" x2="${selectedX}" y1="14" y2="194" stroke="#d3e4ef" stroke-dasharray="3 3"/>`;}
-  svg+='</svg>'; $('#history-chart').innerHTML=svg;
+  if(state.at){const selectedX=x(state.at);if(selectedX>=left&&selectedX<=right)svg+=`<line x1="${selectedX}" x2="${selectedX}" y1="${top}" y2="${bottom}" stroke="#d3e4ef" stroke-dasharray="3 3"/>`;}
+  svg+='</svg>'; chart.innerHTML=svg;
   $('#chart-start').textContent=time(start,state.seconds>=86400); $('#chart-end').textContent=time(end,state.seconds>=86400);
   $('#chart-empty').textContent=rows.length?'':state.settings?.history_enabled===false?t('recordDisabled'):t('noHistory');
   $('#range-summary').textContent=rows.length?`${rows.reduce((n,r)=>n+(r.sample_count||1),0).toLocaleString()} ${state.language==='en'?'samples':'筆'}`:'';
   $('#timeline').disabled=!rows.length; $('#timeline').max=Math.max(0,rows.length-1);
-  if(!state.at&&!state.selectionPending)$('#timeline').value=Math.max(0,rows.length-1);
+  if(!state.selectionPending)$('#timeline').value=state.at?historyIndexAt(rows,state.metric,state.at):Math.max(0,rows.length-1);
   $('#export').href='/api/export.csv?'+query({seconds:state.seconds,until:end});
   $('#return-live').hidden=!state.at;
 }
@@ -153,19 +199,20 @@ async function loadHistory() {
   state.series=data.rows;state.range=data;renderHistory();
 }
 const selection=new SnapshotSelection({
-  onPending(pending,request){state.selectionPending=pending;$('#view-monitor').classList.toggle('selection-loading',pending);$('#view-monitor').setAttribute('aria-busy',String(pending));if(pending){state.processRequest++;$('#timeline').value=request.index;$('#selected-summary').hidden=false;$('#selected-summary').textContent=t('loading')+(finite(request.at)?' '+time(request.at,true):'');}else if(!state.at){$('#selected-summary').hidden=true;}renderHosts();},
+  onPending(pending,request){state.selectionPending=pending;$('#view-monitor').classList.toggle('selection-loading',pending);$('#view-monitor').setAttribute('aria-busy',String(pending));if(pending){state.processRequest++;$('#timeline').value=request.index;$('#selected-summary').hidden=false;$('#selected-summary').textContent=t('loading')+(finite(request.at)?' '+time(request.at,true):'');}else {if(!state.at)$('#selected-summary').hidden=true;renderHistory();}renderHosts();},
   onCommit({snapshot,processes},request){
     banner('');state.at=request.live?null:snapshot.snapshot.timestamp;state.selected=request.live?null:snapshot.snapshot;if(request.live)state.live=snapshot.snapshot;state.metric=request.metric;state.offset=0;
     $('#timeline').value=request.index;$('#process-sort').value=request.sort;
     renderResources(state.selected||state.live);renderHistory();renderProcesses(processes);
     if(request.live){$('#selected-summary').hidden=true;return;}
-    const sample=state.selected,gpus=sample.gpus||[],value=({cpu:sample.cpu?.percent,memory:sample.memory?.percent,gpu:max(gpus.map(g=>g.utilization)),gpu_memory:max(gpus.filter(g=>!g.memory_shared).map(g=>g.memory_total?100*(g.memory_used||0)/g.memory_total:null)),disk:max((sample.disks||[]).map(d=>d.percent)),temperature:max(gpus.map(g=>g.temperature))})[state.metric];
+    const sample=state.selected,gpus=sample.gpus||[],value=({cpu:sample.cpu?.percent,memory:sample.memory?.percent,gpu:max(gpus.map(g=>g.utilization)),gpu_memory:gpuMemoryPeak(gpus)?.value,disk:max((sample.disks||[]).map(d=>d.percent)),temperature:max(gpus.map(g=>g.temperature))})[state.metric];
     const summary=$('#selected-summary');summary.hidden=false;
     summary.innerHTML=`<span>${t('selectedTime')} <strong>${esc(time(state.at,true))}</strong></span><span>${request.peak?t('peak')+' ':''}${names[state.metric]} <strong>${pct(value)}${state.metric==='temperature'?' °C':'%'}</strong></span>`;
   }
 });
 async function selectSample(index,at=null) {
   if(!state.series.length&&at===null)return;
+  if(at!==null)index=historyIndexAt(state.series,state.metric,at);
   const row=state.series[Math.max(0,Math.min(state.series.length-1,index))],selectedAt=at??row[state.metric+'_max_at']??row.timestamp;
   const request={host:state.host,at:selectedAt,index,metric:state.metric,peak:at===null,exact:at!==null,sort:state.metric==='memory'?'memory':state.metric==='gpu_memory'?'gpu_memory':'cpu'};
   try{return await selection.load(request,{
@@ -230,7 +277,7 @@ function renderEvents() {
   $('#events-list').innerHTML=rows.length?rows.map(e=>{
     const ctx=e.context||{}, processes=ctx.processes||ctx.top_processes||[], culprit=processes[0]||ctx.process||null;
     const detail=ctx.error||(culprit?`${culprit.name||''} · PID ${culprit.pid}${finite(culprit.cpu)?' · CPU '+pct(culprit.cpu)+'%':''} · ${e.rule.startsWith('gpu')?'VRAM':'RAM'} ${size(culprit.memory)}`:'');
-    return `<article class="panel event-card ${e.status} ${e.severity}"><span class="dot"></span><div><div class="event-title">${esc(eventTitle(e))}</div><div class="event-meta"><span>${esc(state.hosts.find(h=>h.id===e.host_id)?.name||e.host_id)}</span><span>${time(e.started_at,true)}</span><span>${t(e.status)}</span>${finite(e.value)&&e.rule!=='host_offline'?`<span>${pct(e.value)}${e.rule==='gpu_temperature'?' °C':'%'} / ${t('threshold')} ${pct(e.threshold)}</span>`:''}${e.acknowledged?`<span>${t('acked')}</span>`:''}</div>${detail?`<div class="event-context">${esc(detail)}</div>`:''}</div><div class="event-actions">${e.rule!=='host_offline'?`<button class="text-button" data-inspect-event="${e.id}">${t('viewSample')}</button>`:''}${!e.acknowledged?`<button class="text-button" data-ack="${e.id}">${t('ack')}</button>`:''}</div></article>`;
+    return `<article class="panel event-card ${e.status} ${e.severity}"><span class="dot"></span><div><div class="event-title">${esc(eventTitle(e))}</div><div class="event-meta"><span>${esc(state.hosts.find(h=>h.id===e.host_id)?.name||e.host_id)}</span><span>${time(e.started_at,true)}</span><span>${t(e.status)}</span>${finite(e.value)&&e.rule!=='host_offline'?`<span>${t('peak')} ${pct(e.peak_value??e.value)}${e.rule==='gpu_temperature'?' °C':'%'} / ${t('threshold')} ${pct(e.threshold)}</span>`:''}${e.acknowledged?`<span>${t('acked')}</span>`:''}</div>${detail?`<div class="event-context">${esc(detail)}</div>`:''}</div><div class="event-actions">${e.rule!=='host_offline'?`<button class="text-button" data-inspect-event="${e.id}">${t('viewSample')}</button>`:''}${!e.acknowledged?`<button class="text-button" data-ack="${e.id}">${t('ack')}</button>`:''}</div></article>`;
   }).join(''):`<div class="panel empty-state">${t('noEvents')}</div>`;
 }
 async function loadEvents(){const data=await api('/api/events');state.events=data.events;renderEvents();}
@@ -238,18 +285,18 @@ async function loadSettings(){state.settings=await api('/api/settings');state.la
 function fillSettings(){const form=$('#settings-form');for(const element of form.elements){if(!element.name)continue;const value=element.name.startsWith('threshold_')?state.settings.thresholds[element.name.slice(10)]:state.settings[element.name];if(element.type==='checkbox')element.checked=Boolean(value);else element.value=value??'';}state.settingsBaseline=readSettingsValues(form);}
 function renderConfiguredHosts(){const hosts=state.settings?.fleet||[];$('#configured-hosts').innerHTML=hosts.length?hosts.map(h=>`<div class="configured-host"><div><strong>${esc(h.name)}</strong><code>${esc(h.target)}</code></div><div class="configured-actions"><button class="text-button" data-edit-host="${esc(h.id)}">${t('edit')}</button><button class="text-button danger-button" data-remove-host="${esc(h.id)}">${t('remove')}</button></div></div>`).join(''):`<div class="empty-state">${t('noHosts')}</div>`;}
 function hostDialog(id=null){const host=state.settings?.fleet.find(h=>h.id===id);const form=$('#host-form');form.reset();form.elements.id.value=id||'';for(const key of ['name','target','command'])if(host)form.elements[key].value=host[key];$('#host-dialog-title').textContent=t(id?'editHost':'addHost');$('#host-error').textContent='';$('#host-dialog').showModal();}
-function showView(view){state.view=view;$$('.view').forEach(el=>el.hidden=el.id!=='view-'+view);$$('[data-view]').forEach(el=>el.classList.toggle('active',el.dataset.view===view));if(view==='settings')loadSettings().catch(e=>banner(e.message));if(view==='events')loadEvents().catch(e=>banner(e.message));}
-async function switchHost(id){banner('');selection.cancel();state.host=id;state.generation++;state.at=null;state.selected=null;state.offset=0;state.series=[];$('#selected-summary').hidden=true;renderHistory();await Promise.all([loadState(),loadHistory(),loadProcesses()]);}
+function showView(view){state.view=view;$$('.view').forEach(el=>el.hidden=el.id!=='view-'+view);$$('[data-view]').forEach(el=>el.classList.toggle('active',el.dataset.view===view));if(view==='monitor')renderHistory();if(view==='settings')loadSettings().catch(e=>banner(e.message));if(view==='events')loadEvents().catch(e=>banner(e.message));}
+async function switchHost(id){banner('');selection.cancel();state.host=id;state.generation++;state.at=null;state.selected=null;state.offset=0;state.series=[];state.range=null;$('#selected-summary').hidden=true;renderHistory();await Promise.all([loadState(),loadHistory(),loadProcesses()]);}
 async function refresh(){try{await loadState();if(state.view==='monitor')await loadProcesses();}catch(error){banner(`${t('disconnected')} ${error.message}`,'connection');$('#connection-status').className='status offline';$('#connection-status').textContent=t('offline');}}
 document.addEventListener('click', async(event)=>{
   const target=event.target.closest('button,a');if(!target)return;
   try {
     if(target.dataset.view)showView(target.dataset.view);
     if(target.dataset.host)await switchHost(target.dataset.host);
-    if(target.dataset.metric){state.metric=target.dataset.metric;metrics(state.selected||state.live);renderHistory();if(state.at)await selectSample(Number($('#timeline').value));}
+    if(target.dataset.metric){state.metric=target.dataset.metric;metrics(state.selected||state.live);renderHistory();if(state.at)await selectSample(historyIndexAt(state.series,state.metric,state.at),state.at);}
     if(target.dataset.seconds){state.seconds=Number(target.dataset.seconds);$$('[data-seconds]').forEach(el=>el.classList.toggle('active',el===target));await loadHistory();}
     if(target.dataset.ack){await api(`/api/events/${target.dataset.ack}/ack`,{});await loadEvents();}
-    if(target.dataset.inspectEvent){const e=state.events.find(e=>e.id===Number(target.dataset.inspectEvent));if(e){const target=eventInspection(e);await switchHost(target.host);state.metric=names[target.metric]?target.metric:'cpu';showView('monitor');await selectSample(0,target.at);}}
+    if(target.dataset.inspectEvent){const e=state.events.find(e=>e.id===Number(target.dataset.inspectEvent));if(e){const target=eventInspection(e);clearTimeout(searchTimer);resetEventFilters($('#process-search'),$('#gpu-only'));await switchHost(target.host);state.metric=names[target.metric]?target.metric:'cpu';showView('monitor');await selectSample(historyIndexAt(state.series,state.metric,target.at),target.at);}}
     if(target.dataset.editHost)hostDialog(target.dataset.editHost);
     if(target.dataset.removeHost){const id=target.dataset.removeHost;state.settings=await api('/api/settings',{fleet:state.settings.fleet.filter(h=>h.id!==id)});renderConfiguredHosts();if(state.host===id)await switchHost('local');else await loadState();toast(t('saved'));}
     if(target.classList.contains('close-dialog'))target.closest('dialog').close();
@@ -269,7 +316,7 @@ $('#add-host').addEventListener('click',()=>hostDialog());$('#settings-add-host'
 $('#copy-command').addEventListener('click',async()=>{try{await navigator.clipboard.writeText($('#detail-command').textContent);$('#copy-result').textContent=t('copied');}catch{const selection=getSelection(),range=document.createRange();range.selectNodeContents($('#detail-command'));selection.removeAllRanges();selection.addRange(range);$('#copy-result').textContent=t('copyManual');}});
 let timelineTimer;
 $('#timeline').addEventListener('input',()=>{clearTimeout(timelineTimer);timelineTimer=setTimeout(()=>selectSample(Number($('#timeline').value)).catch(e=>banner(e.message)),100);});
-$('#history-chart').addEventListener('click',event=>{if(!state.series.length)return;const rect=$('#history-chart svg').getBoundingClientRect(),fraction=Math.max(0,Math.min(1,((event.clientX-rect.left)/rect.width*1000-36)/950)),stamp=state.chartStart+fraction*(state.chartEnd-state.chartStart);let nearest=0;state.series.forEach((row,i)=>{if(Math.abs(row.timestamp-stamp)<Math.abs(state.series[nearest].timestamp-stamp))nearest=i;});selectSample(nearest).catch(e=>banner(e.message));});
+$('#history-chart').addEventListener('click',event=>{if(!state.series.length)return;const rect=$('#history-chart svg').getBoundingClientRect(),{width,left,right}=state.chartPlot,fraction=Math.max(0,Math.min(1,((event.clientX-rect.left)/rect.width*width-left)/(right-left))),stamp=state.chartStart+fraction*(state.chartEnd-state.chartStart);selectSample(historyIndexAt(state.series,state.metric,stamp)).catch(e=>banner(e.message));});
 $('#history-chart').addEventListener('keydown',event=>{if(!['ArrowLeft','ArrowRight','Home','End'].includes(event.key)||!state.series.length)return;event.preventDefault();let index=Number($('#timeline').value);index=event.key==='Home'?0:event.key==='End'?state.series.length-1:index+(event.key==='ArrowRight'?1:-1);selectSample(Math.max(0,Math.min(state.series.length-1,index))).catch(e=>banner(e.message));});
 $('#settings-form').addEventListener('submit',async(event)=>{
   event.preventDefault();const button=event.submitter;button.disabled=true;$('#settings-result').textContent='';
@@ -284,6 +331,7 @@ $('#host-form').addEventListener('submit',async(event)=>{
     const fleet=[...state.settings.fleet.filter(h=>h.id!==host.id),host];state.settings=await api('/api/settings',{fleet});$('#host-dialog').close();renderConfiguredHosts();await switchHost(host.id);showView('monitor');
   }catch(error){$('#host-error').textContent=error.message;}finally{button.disabled=false;}
 });
+window.addEventListener('resize',()=>{if(state.view==='monitor')renderHistory();});
 async function poll(){if(!document.hidden)await refresh();setTimeout(poll,Math.max(1000,(state.settings?.interval||1)*1000));}
 async function pollHistory(){if(!document.hidden){try{await Promise.all([loadHistory(),loadEvents()]);banner('','history');}catch(error){banner(error.message,'history');}}setTimeout(pollHistory,8000);}
 (async()=>{language();renderResources(null);renderHistory();try{await loadSettings();await Promise.all([loadState(),loadHistory(),loadProcesses(),loadEvents()]);}catch(error){banner(error.message);}setTimeout(poll,1500);setTimeout(pollHistory,8000);})();
