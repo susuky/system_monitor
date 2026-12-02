@@ -8,4 +8,21 @@
 
 .host-heading{flex-wrap:wrap}.status.historical{color:var(--blue);background:#1b2b40}#host-context{flex-basis:100%;color:var(--blue);font-size:11px;margin-top:-8px;font-variant-numeric:tabular-nums}.selection-loading .metric-grid,.selection-loading .detail-grid,.selection-loading .process-panel{opacity:.35;pointer-events:none}.event-actions .text-button{min-width:60px;min-height:40px}.record-dot.offline{background:var(--muted)}
 
-@media(max-width:760px){.metric-label{gap:4px;align-items:flex-start}.metric-detail{white-space:normal;overflow-wrap:anywhere}.chart text{font-size:11px}}
+.metric-detail{white-space:normal;overflow:visible;overflow-wrap:anywhere}.metric-label{gap:5px;align-items:flex-start}.metric-total{display:flex;flex-direction:column;gap:2px;margin-top:8px;color:var(--muted);font-size:10px;line-height:1.45}.metric-total strong{font-weight:500;color:var(--text)}.gpu-metadata{flex-wrap:wrap;gap:5px 12px}
+
+.chart text{font-size:11px}.live-link{white-space:nowrap;flex-shrink:0}
+@media(max-width:760px){.segmented button,.history-tools .text-button{min-height:36px}.chart-toolbar{gap:8px;align-items:flex-start}#chart-legend{min-width:0;gap:0 10px}.legend-button{min-height:36px}.live-link{min-height:36px;min-width:82px;padding-left:6px;padding-right:6px}}
+
+@media(max-width:480px){
+  .metric-label>span{display:none}
+  .process-panel table{table-layout:fixed;min-width:0;width:100%}
+  .process-panel th,.process-panel td{padding-left:10px;padding-right:10px}
+  .process-panel th:first-child,.process-panel td:first-child{position:static;box-shadow:none}
+  .process-panel th:nth-child(2),.process-panel td:nth-child(2){width:66px}
+  .process-panel th:nth-child(n+3),.process-panel td:nth-child(n+3){display:none}
+  .process-panel[data-resource="cpu"] th:nth-child(3),.process-panel[data-resource="cpu"] td:nth-child(3),
+  .process-panel[data-resource="memory"] th:nth-child(4),.process-panel[data-resource="memory"] td:nth-child(4),
+  .process-panel[data-resource="gpu_memory"] th:nth-child(5),.process-panel[data-resource="gpu_memory"] td:nth-child(5){display:table-cell;width:88px;text-align:right}
+  .process-panel .process-name{max-width:100%;width:100%}
+  .process-panel td.empty-cell{white-space:normal}
+}

@@ -11,7 +11,7 @@ class BrowserStateTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         setup = '''
 const assert=require('node:assert/strict');
-const {SnapshotSelection,eventInspection,readSettingsValues,settingsPatch,gpuMemoryPeak,historyIndexAt,historySegments,resetEventFilters}=require('./sysmon/web_assets/app.js');
+const {SnapshotSelection,eventInspection,selectionTarget,historyIndex,processResource,gpuSummary,readSettingsValues,settingsPatch,historySegments,resetEventFilters}=require('./sysmon/web_assets/app.js');
 function deferred(){let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b});return{promise,resolve,reject};}
 (async()=>{
 '''
@@ -27,12 +27,12 @@ const gpus=[
 {index:2,memory_used:null,memory_total:8},
 {index:3,memory_shared:true,memory_used:99,memory_total:100}
 ];
-const peak=gpuMemoryPeak(gpus);
+const peak=gpuSummary(gpus).highest;
 assert.equal(peak.index,0);
 assert.equal(peak.used,23.8);assert.equal(peak.total,24);
-assert.ok(Math.abs(peak.value-99.1666667)<0.0001);
-assert.equal(gpuMemoryPeak([{index:0,memory_used:null,memory_total:24}]),null);
-assert.equal(gpuMemoryPeak([{index:0,memory_used:0,memory_total:24}]).value,0);
+assert.ok(Math.abs(peak.percent-99.1666667)<0.0001);
+assert.equal(gpuSummary([{index:0,memory_used:null,memory_total:24}]).highest,null);
+assert.equal(gpuSummary([{index:0,memory_used:0,memory_total:24}]).highest.percent,0);
 ''')
 
     def test_sparse_history_retains_isolated_points_and_uses_peak_timestamps(self):
@@ -46,9 +46,9 @@ const rows=[
 assert.deepEqual(historySegments(rows,'cpu',20),[
 [{stamp:100,value:40},{stamp:115,value:70}],
 [{stamp:175,value:90}],[{stamp:190,value:3}]]);
-assert.equal(historyIndexAt(rows,'cpu',175),2);
-assert.equal(historyIndexAt(rows,'cpu',115),1);
-assert.equal(historyIndexAt([],'cpu',175),0);
+assert.equal(historyIndex(rows,175,'cpu'),2);
+assert.equal(historyIndex(rows,115,'cpu'),1);
+assert.equal(historyIndex([],175,'cpu'),-1);
 ''')
 
     def test_event_replay_removes_prior_process_filters(self):
@@ -134,6 +134,131 @@ assert.equal(commits.length,1);assert.equal(commits[0].processes.rows[0].pid,200
 assert.deepEqual(eventInspection({host_id:'ll1',rule:'disk',started_at:100,updated_at:999,context:{timestamp:145}}),{host:'ll1',metric:'disk',at:145});
 assert.deepEqual(eventInspection({host_id:'windows',rule:'gpu_temperature',started_at:100,updated_at:999,context:{}}),{host:'windows',metric:'temperature',at:100});
 assert.equal(eventInspection({host_id:'ll1',rule:'gpu_idle',started_at:100,context:{}}).metric,'gpu');
+''')
+
+
+    def test_phone_process_columns_follow_the_resource_being_investigated(self):
+        self.run_script('''
+assert.equal(processResource('gpu_memory','cpu'),'gpu_memory');
+assert.equal(processResource('memory','gpu_memory'),'memory');
+assert.equal(processResource('cpu','gpu_memory'),'cpu');
+assert.equal(processResource('name','gpu_memory'),'gpu_memory');
+assert.equal(processResource('pid','memory'),'memory');
+assert.equal(processResource('name','gpu'),'gpu_memory');
+assert.equal(processResource('pid','cpu'),'cpu');
+''')
+
+    def test_gpu_card_keeps_device_peak_and_total_denominators_separate(self):
+        self.run_script('''
+const GiB=1024**3;
+const summary=gpuSummary([
+ {index:0,utilization:30,temperature:60,memory_used:31.5*GiB,memory_total:32*GiB},
+ {index:1,utilization:90,temperature:70,memory_used:1*GiB,memory_total:32*GiB}
+]);
+assert.equal(summary.busiest.index,1);
+assert.deepEqual(summary.highest,{index:0,used:31.5*GiB,total:32*GiB,percent:98.4375});
+assert.deepEqual(summary.total,{used:32.5*GiB,total:64*GiB,percent:50.78125});
+const mixed=gpuSummary([{index:2,memory_used:15,memory_total:16},{index:9,memory_used:40,memory_total:80}]);
+assert.equal(mixed.highest.index,2);
+assert.equal(mixed.highest.percent,93.75);
+assert.equal(mixed.total.percent,100*55/96);
+''')
+
+    def test_gpu_unknown_memory_is_not_zero_and_shared_ram_is_excluded(self):
+        self.run_script('''
+const known={index:0,memory_used:0,memory_total:32};
+const missing={index:1,memory_used:null,memory_total:32};
+const shared={index:2,memory_shared:true,memory_used:100,memory_total:100};
+const summary=gpuSummary([known,missing,shared]);
+assert.equal(summary.highest.index,0);
+assert.equal(summary.highest.percent,0);
+assert.equal(summary.complete,false);
+assert.deepEqual(summary.total,{used:null,total:64,percent:null});
+assert.equal(gpuSummary([missing]).highest,null);
+assert.deepEqual(gpuSummary([known,shared]).total,{used:0,total:32,percent:0});
+assert.equal(gpuSummary([shared]).dedicated,0);
+assert.equal(gpuSummary([{index:0,memory_used:10,memory_total:null}]).highest,null);
+''')
+
+    def test_timeline_selection_uses_metric_peak_timestamps_with_gaps(self):
+        self.run_script('''
+const rows=[
+ {timestamp:120,cpu_max_at:110,memory_max_at:120},
+ {timestamp:300,cpu_max_at:250,memory_max_at:290},
+ {timestamp:420,cpu_max_at:400,memory_max_at:410}
+];
+assert.equal(historyIndex(rows,399,'cpu'),2);
+assert.equal(historyIndex(rows,280,'memory'),1);
+assert.equal(historyIndex(rows,105,'cpu'),0);
+assert.equal(historyIndex(rows,900,'cpu'),2);
+assert.equal(historyIndex([] ,100,'cpu'),-1);
+const inspected=eventInspection({host_id:'workstation',rule:'gpu_memory',context:{timestamp:400},started_at:390});
+assert.equal(inspected.at,400);
+assert.equal(historyIndex(rows,inspected.at,'memory'),2);
+''')
+
+    def test_single_history_bucket_draws_the_peak_not_the_average(self):
+        self.run_script('''
+const source=require('node:fs').readFileSync('./sysmon/web_assets/app.js','utf8');
+const begin=source.indexOf('function renderHistory() {');
+const end=source.indexOf('async function loadHistory()',begin);
+const elements=new Map();
+const element=selector=>{
+  if(!elements.has(selector))elements.set(selector,{innerHTML:'',textContent:'',clientWidth:360,setAttribute(){}});
+  return elements.get(selector);
+};
+const state={metric:'gpu_memory',seconds:604800,range:{since:0,until:160},at:120,pendingSelection:null,
+  settings:{history_interval:5},series:[{timestamp:130,sample_count:10,gpu_memory:50,gpu_memory_max:98.4375,gpu_memory_max_at:120}]};
+const render=new Function('state','$','$$','names','colors','finite','getComputedStyle','time','t','query',
+  source.slice(begin,end)+';return renderHistory();');
+render(state,element,()=>[],{gpu_memory:'VRAM'},{gpu_memory:'#f1c574'},Number.isFinite,
+  ()=>({paddingLeft:'12px',paddingRight:'12px'}),String,key=>key,()=> '');
+const svg=element('#history-chart').innerHTML;
+const marker=svg.match(/<circle cx="([^"]+)" cy="([^"]+)"/);
+assert.ok(marker,'A single bucket needs a visible peak marker');
+assert.equal(Number(marker[1]),state.chartLeft);
+const grid=[...svg.matchAll(/class="gridline"[^>]*y1="([^"]+)"/g)].map(m=>Number(m[1]));
+const level=(Math.max(...grid)-Number(marker[2]))/(Math.max(...grid)-Math.min(...grid));
+assert.ok(Math.abs(level-.984375)<1e-8,'The visible marker is 98.4375%, not the 50% average');
+assert.ok(svg.includes('viewBox="0 0 336 210"'),'Chart coordinates follow the narrow content width');
+assert.equal(element('#timeline').value,120);
+''')
+
+    def test_offline_live_commit_clears_a_pending_historical_selection(self):
+        self.run_script('''
+const old=deferred(),commits=[],pending=[];
+const selection=new SnapshotSelection({onPending:value=>pending.push(value),onCommit:(data,request)=>commits.push({data,request})});
+const history=selection.load({at:100,exact:true},{snapshot:()=>old.promise,processes:()=>Promise.resolve({rows:[{pid:100}]})});
+const live=selection.load({at:null,live:true},{snapshot:()=>Promise.resolve({snapshot:null,hosts:[{id:'lab',status:'offline'}]}),processes:()=>Promise.resolve({rows:[],total:0,timestamp:null})});
+assert.equal(await live,true);
+old.resolve({snapshot:{timestamp:100}});assert.equal(await history,false);
+assert.equal(commits.length,1);
+assert.equal(commits[0].request.live,true);
+assert.equal(commits[0].data.snapshot.snapshot,null);
+assert.deepEqual(commits[0].data.processes.rows,[]);
+assert.deepEqual(pending,[true,true,false]);
+''')
+
+    def test_metric_and_range_actions_follow_the_pending_investigation(self):
+        self.run_script('''
+assert.deepEqual(selectionTarget({at:10000,pendingSelection:{at:20000,exact:true}}),{at:20000,exact:true});
+assert.deepEqual(selectionTarget({at:10000,pendingSelection:{at:205,exact:false}}),{at:205,exact:false});
+assert.deepEqual(selectionTarget({at:190,pendingSelection:null}),{at:190,exact:true});
+assert.deepEqual(selectionTarget({at:10000,pendingSelection:{at:null,live:true}}),{at:null,exact:true});
+const pending=selectionTarget({at:10000,pendingSelection:{at:20000,exact:true}});
+const until=Math.min(30000,pending.at+900/2);
+assert.equal(until,20450,'15m must include the in-flight selection, not the previously rendered snapshot');
+''')
+
+    def test_offline_event_inspects_latest_sample_before_disconnect(self):
+        self.run_script('''
+const target=eventInspection({host_id:'lab',rule:'host_offline',started_at:205,context:{error:'timeout'}});
+assert.deepEqual(target,{host:'lab',metric:'cpu',at:205});
+const commits=[];
+const selection=new SnapshotSelection({onPending:()=>{},onCommit:(data,request)=>commits.push({data,request})});
+await selection.load({...target,exact:false},{snapshot:()=>Promise.resolve({snapshot:{timestamp:190}}),processes:()=>Promise.resolve({timestamp:190,rows:[{pid:100}]})});
+assert.equal(commits[0].data.snapshot.snapshot.timestamp,190);
+assert.equal(commits[0].data.processes.timestamp,190);
 ''')
 
 
