@@ -148,20 +148,35 @@ class MonitorController:
                 "recording": bool(self.settings.get("history_enabled", True))}
 
     def processes(self, host_id: str, query: str = "", sort: str = "cpu", offset: int = 0,
-                  limit: int = 50, at: float | None = None, gpu_only: bool = False) -> dict:
+                  limit: int = 50, at: float | None = None, gpu_only: bool = False,
+                  gpu_index: int | None = None) -> dict:
         snapshot = self.snapshot(host_id, at) or {}
-        gpu_processes = {}
+        host_processes = snapshot.get("processes", [])
+        host_pids = {process.get("pid") for process in host_processes}
+        gpu_processes, gpu_details = {}, {}
+        detail_fields = ("name", "user", "cpu", "command", "create_time", "ppid", "status", "threads")
         for gpu in snapshot.get("gpus", []):
             for process in gpu.get("processes", []):
-                entry = gpu_processes.setdefault(process.get("pid"), {"gpu_memory": 0, "gpu": []})
+                pid = process.get("pid")
+                if pid not in host_pids:
+                    details = gpu_details.setdefault(pid, {"pid": pid, "cpu": None, "memory": None})
+                    for key in detail_fields:
+                        if details.get(key) in (None, "") and process.get(key) is not None:
+                            details[key] = process[key]
+                    if details["memory"] is None:
+                        details["memory"] = process.get("host_memory")
+                if gpu_index is not None and gpu.get("index") != gpu_index:
+                    continue
+                entry = gpu_processes.setdefault(pid, {"gpu_memory": 0, "gpu": []})
                 memory = process.get("memory")
                 if memory is None or entry["gpu_memory"] is None:
                     entry["gpu_memory"] = None
                 else:
                     entry["gpu_memory"] += memory
                 entry["gpu"].append(gpu.get("index"))
-        rows = [dict(process, **gpu_processes.get(process.get("pid"), {})) for process in snapshot.get("processes", [])]
-        if gpu_only:
+        rows = [dict(process, **gpu_processes.get(process.get("pid"), {})) for process in host_processes]
+        rows.extend(dict(gpu_details[pid], **usage) for pid, usage in gpu_processes.items() if pid not in host_pids)
+        if gpu_only or gpu_index is not None:
             rows = [row for row in rows if row.get("pid") in gpu_processes]
         if query:
             words = query.casefold().split()
@@ -252,7 +267,7 @@ def make_server(controller: MonitorController, host: str = "127.0.0.1", port: in
 
         def _query(self) -> tuple[str, dict[str, str]]:
             url = urlsplit(self.path)
-            return url.path, {key: values[-1] for key, values in parse_qs(url.query).items()}
+            return url.path, {key: values[-1] for key, values in parse_qs(url.query, keep_blank_values=True).items()}
 
         @staticmethod
         def _number(query: dict, key: str, default: float, lower: float, upper: float) -> float:
@@ -278,9 +293,18 @@ def make_server(controller: MonitorController, host: str = "127.0.0.1", port: in
                 if path == "/api/state":
                     self.json(controller.state(identity))
                 elif path == "/api/processes":
+                    gpu_index = None
+                    if "gpu_index" in query:
+                        try:
+                            gpu_index = int(query["gpu_index"])
+                        except ValueError:
+                            raise ValueError("gpu_index must be a non-negative integer") from None
+                        if gpu_index < 0:
+                            raise ValueError("gpu_index must be a non-negative integer")
                     self.json(controller.processes(identity, query.get("q", ""), query.get("sort", "cpu"),
                               int(self._number(query, "offset", 0, 0, 1e7)),
-                              int(self._number(query, "limit", 50, 1, 200)), at, query.get("gpu") == "1"))
+                              int(self._number(query, "limit", 50, 1, 200)), at, query.get("gpu") == "1",
+                              gpu_index=gpu_index))
                 elif path in ("/api/history", "/api/export.csv"):
                     seconds = self._number(query, "seconds", 3600, 60, 365 * 86400)
                     points = int(self._number(query, "points", 10000 if path.endswith("csv") else 360, 1, 10000))

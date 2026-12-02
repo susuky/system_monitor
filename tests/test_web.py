@@ -157,6 +157,77 @@ class WebTests(unittest.TestCase):
         self.assertEqual(data["rows"][0]["gpu_memory"], 0)
         self.assertIsNone(data["rows"][1]["gpu_memory"])
 
+    def test_gpu_processes_missing_from_host_list_are_kept_and_scoped_per_device(self):
+        gib = 1024**3
+        at = self.snapshot["timestamp"] + 1
+        snapshot = sample(at)
+        snapshot["gpus"] = [
+            {"index": 0, "memory_used": 7 * gib, "memory_total": 16 * gib, "processes": [
+                {"pid": 10, "name": "trainer", "memory": gib, "host_memory": 999},
+                {"pid": 90, "name": "gpu-only-worker", "memory": 3 * gib,
+                 "host_memory": 2 * gib, "cpu": 0.0, "user": "gpu-user",
+                 "command": "cuda --job only", "create_time": at - 60},
+                {"pid": 91, "name": "unknown-first", "memory": None},
+                {"pid": 92, "name": "unknown-second", "memory": 2 * gib},
+            ]},
+            {"index": 1, "memory_used": 8 * gib, "memory_total": 16 * gib, "processes": [
+                {"pid": 90, "name": "gpu-only-worker", "memory": 4 * gib},
+                {"pid": 91, "name": "unknown-first", "memory": gib},
+                {"pid": 92, "name": "unknown-second", "memory": None},
+            ]},
+        ]
+        self.controller._ingest(snapshot)
+
+        for suffix in ("", f"&at={at}"):
+            with self.subTest(historical=bool(suffix)):
+                code, _, data = self.request("/api/processes?sort=gpu_memory" + suffix)
+                self.assertEqual(code, 200)
+                self.assertEqual(data["timestamp"], at)
+                self.assertEqual(data["historical"], bool(suffix))
+                self.assertEqual(data["total"], 5)
+                self.assertEqual(data["rows"][0]["pid"], 90)
+                rows = {row["pid"]: row for row in data["rows"]}
+                worker = rows[90]
+                self.assertEqual(worker["gpu_memory"], 7 * gib)
+                self.assertEqual(worker["gpu"], [0, 1])
+                self.assertEqual(worker["memory"], 2 * gib)
+                self.assertEqual(worker["cpu"], 0)
+                self.assertEqual(worker["user"], "gpu-user")
+                self.assertEqual(worker["command"], "cuda --job only")
+                self.assertEqual(worker["create_time"], at - 60)
+                self.assertEqual(rows[10]["memory"], 300)
+                for pid in (91, 92):
+                    self.assertIsNone(rows[pid]["gpu_memory"])
+                    self.assertIsNone(rows[pid]["memory"])
+                    self.assertIsNone(rows[pid]["cpu"])
+
+                _, _, data = self.request("/api/processes?gpu=1" + suffix)
+                self.assertEqual({row["pid"] for row in data["rows"]}, {10, 90, 91, 92})
+                _, _, data = self.request("/api/processes?q=cuda%20only" + suffix)
+                self.assertEqual([row["pid"] for row in data["rows"]], [90])
+
+                for index, expected in ((0, {10: gib, 90: 3 * gib, 91: None, 92: 2 * gib}),
+                                        (1, {90: 4 * gib, 91: gib, 92: None})):
+                    _, _, data = self.request(f"/api/processes?gpu_index={index}&sort=gpu_memory" + suffix)
+                    self.assertEqual(data["timestamp"], at)
+                    self.assertEqual({row["pid"]: row["gpu_memory"] for row in data["rows"]}, expected)
+                    self.assertTrue(all(row["gpu"] == [index] for row in data["rows"]))
+                    worker = next(row for row in data["rows"] if row["pid"] == 90)
+                    self.assertEqual(worker["memory"], 2 * gib)
+
+                _, _, data = self.request("/api/processes?gpu_index=1&q=trainer" + suffix)
+                self.assertEqual(data["rows"], [])
+                _, _, data = self.request("/api/processes?gpu_index=99" + suffix)
+                self.assertEqual(data["rows"], [])
+                self.assertEqual(data["total"], 0)
+
+    def test_gpu_index_requires_a_nonnegative_integer(self):
+        for value in ("", "-1", "1.5", "1.0", "nan", "inf", "one"):
+            with self.subTest(value=value):
+                code, _, data = self.request("/api/processes?gpu_index=" + value)
+                self.assertEqual(code, 400)
+                self.assertIn("gpu_index", data["error"])
+
     def test_persisted_history_peak_inspection_and_csv(self):
         stamp = self.snapshot["timestamp"]
         low = sample(stamp + 1)
