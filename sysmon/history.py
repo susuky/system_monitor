@@ -162,10 +162,24 @@ class HistoryStore:
     def prune(self, now: float | None = None) -> int:
         cutoff = (time.time() if now is None else now) - self.retention_days * 86400
         with self._lock, self._db:
-            result = self._db.execute("DELETE FROM samples WHERE timestamp < ?", (cutoff,)).rowcount
             self._db.execute(
                 "DELETE FROM events WHERE status = 'resolved' AND updated_at < ?", (cutoff,),
             )
+            # Keep the one sample each remaining event opens, including the
+            # last sample before a disconnect.
+            result = self._db.execute("""
+                DELETE FROM samples WHERE timestamp < ?
+                AND (host_id, timestamp) NOT IN (
+                    SELECT event.host_id, kept.timestamp
+                    FROM events AS event JOIN samples AS kept
+                    ON kept.host_id = event.host_id
+                    AND kept.timestamp = CASE WHEN event.rule = 'host_offline' THEN (
+                        SELECT MAX(previous.timestamp) FROM samples AS previous
+                        WHERE previous.host_id = event.host_id
+                        AND previous.timestamp <= event.started_at
+                    ) ELSE json_extract(event.context, '$.timestamp') END
+                )
+            """, (cutoff,)).rowcount
         return result
 
     def series(

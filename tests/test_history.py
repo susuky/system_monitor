@@ -85,6 +85,79 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(len(store.series()), 1)
         self.assertEqual([event["id"] for event in store.events()], [active["id"]])
 
+
+    def test_retention_keeps_only_the_active_peak_for_its_host(self):
+        settings = deepcopy(DEFAULT_SETTINGS)
+        settings.update(retention_days=1, history_interval=.2, alert_duration=0)
+        store = self.store(retention_days=1)
+        session = MonitoringSession(settings, store=store)
+        for stamp, memory in ((100000, 40), (100001, 99), (100002, 96)):
+            incident = sample(stamp, memory=memory)
+            incident["processes"][0]["name"] = f"host-a-{stamp}"
+            session.ingest(incident, "host-a")
+            session.ingest(sample(stamp), "host-b")
+
+        event = next(event for event in store.events("host-a") if event["rule"] == "memory")
+        self.assertEqual(store.prune(now=300000), 5)
+        replay = store.snapshot_at(event["context"]["timestamp"], "host-a")
+        self.assertEqual(replay["timestamp"], 100001)
+        self.assertEqual(replay["memory"]["percent"], 99)
+        self.assertEqual(replay["processes"][0]["name"], "host-a-100001")
+        self.assertEqual([row["timestamp"] for row in store.series("host-a")], [100001])
+        self.assertEqual(store.series("host-b"), [])
+        self.assertIsNone(store.snapshot_at(100001, "host-b"))
+        self.assertEqual(store.events("host-a")[0]["status"], "active")
+
+    def test_recent_recovery_keeps_its_old_peak_until_the_event_expires(self):
+        settings = deepcopy(DEFAULT_SETTINGS)
+        settings.update(retention_days=1, history_interval=.2, alert_duration=0)
+        store = self.store(retention_days=1)
+        session = MonitoringSession(settings, store=store)
+        session.ingest(sample(100000, memory=99), "lab")
+        session.ingest(sample(300000, memory=40), "lab")
+
+        event = next(event for event in store.events("lab") if event["rule"] == "memory")
+        self.assertEqual(event["status"], "resolved")
+        self.assertEqual(event["context"]["timestamp"], 100000)
+        self.assertEqual(store.prune(now=300001), 0)
+        replay = store.snapshot_at(event["context"]["timestamp"], "lab")
+        self.assertEqual(replay["timestamp"], 100000)
+        self.assertEqual(replay["memory"]["percent"], event["peak_value"])
+
+        self.assertEqual(store.prune(now=400000), 2)
+        self.assertEqual(store.events("lab"), [])
+        self.assertEqual(store.series("lab"), [])
+
+    def test_retention_keeps_the_last_sample_before_a_disconnect_on_that_host(self):
+        store = self.store(retention_days=1)
+        for host, stamp in (("lab", 100000), ("lab", 100010), ("other", 100015)):
+            store.record(sample(stamp), host)
+        session = MonitoringSession(DEFAULT_SETTINGS, store=store)
+        event = session.alerts.host_status("lab", False, "SSH stream ended", timestamp=100020)[0]
+        store.acknowledge(event["id"])
+
+        self.assertEqual(store.prune(now=300000), 2)
+        replay = store.snapshot_at(event["started_at"], "lab")
+        self.assertEqual(replay["timestamp"], 100010)
+        self.assertEqual([row["timestamp"] for row in store.series("lab")], [100010])
+        self.assertEqual(store.series("other"), [])
+        self.assertTrue(store.events("lab")[0]["acknowledged"])
+
+    def test_new_event_peak_releases_the_previous_retained_sample(self):
+        settings = deepcopy(DEFAULT_SETTINGS)
+        settings.update(retention_days=1, history_interval=.2, alert_duration=0)
+        store = self.store(retention_days=1)
+        session = MonitoringSession(settings, store=store)
+        session.ingest(sample(100000, memory=96), "lab")
+        self.assertEqual(store.prune(now=300000), 0)
+        session.ingest(sample(300001, memory=99), "lab")
+        event = next(event for event in store.events("lab") if event["rule"] == "memory")
+        self.assertEqual(event["context"]["timestamp"], 300001)
+
+        self.assertEqual(store.prune(now=300002), 1)
+        self.assertIsNone(store.snapshot_at(100000, "lab"))
+        self.assertEqual(store.snapshot_at(300001, "lab")["memory"]["percent"], 99)
+
     def test_concurrent_tui_and_web_coalesce_samples_and_events(self):
         settings = deepcopy(DEFAULT_SETTINGS)
         settings["alert_duration"] = 0
