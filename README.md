@@ -8,7 +8,7 @@
 
 Vital tracks Windows and Linux machines in a terminal and a responsive web dashboard. See what is using your resources now, find what caused a spike hours ago, and investigate the process behind it. History and events are stored locally; monitoring uses your existing SSH connections.
 
-**v0.3.0** · Linux / Windows / WSL2 / Jetson Orin · English / Traditional Chinese
+**v0.3.1** · Linux / Windows / WSL2 / Jetson Orin · English / Traditional Chinese
 
 [Install](#getting-started) · [History & alerts](#history-and-alerts) · [Multiple hosts & mobile](#web-dashboard-multiple-hosts-and-phones) · [CLI & JSON](#sampling-and-export) · [License](LICENSE)
 
@@ -261,6 +261,12 @@ Leave that process running in its terminal or persistent session. It follows the
 
 History and events are stored on the machine running the recorder or web dashboard. The SSH `--agent` stream supplies live samples to that dashboard. Simulated GPU sessions use a separate `demo:` host in history.
 
+The browser URL preserves the selected host, metric, historical timestamp, and GPU device. Reload it, bookmark it, or reopen it to continue the same investigation. Switching CPU, RAM, and GPU keeps the selected time. GPU incidents focus the affected device and its process memory; select **GPU N ×** to clear the device filter.
+
+Events support host, keyword, date range, and active-status filters, including process names and PIDs. Select unread events to mark them read together. Unread active incidents appear first, and event filters are preserved in the URL.
+
+Normal history follows the retention period. Retained incidents keep their exact peak snapshot, and offline incidents keep the last snapshot before disconnection. Those older snapshots are removed when the referencing events expire.
+
 ## Web Dashboard, Multiple Hosts, and Phones
 
 Press `w` to start or open the background dashboard. Its collector continues after the terminal interface closes. To run the web server directly:
@@ -279,7 +285,7 @@ Install Vital on the remote host and use an SSH connection that already works wi
 | --- | --- |
 | Name | GPU workstation |
 | SSH target | `user@gpu-server`, or an existing SSH alias |
-| Agent command | `vital --agent --interval 2` |
+| Agent command (Advanced) | `vital --agent --interval 2` |
 
 An absolute executable path works when the remote SSH shell has a different `PATH`. For example, a Linux host with Vital installed in the user's local bin directory can use:
 
@@ -287,7 +293,7 @@ An absolute executable path works when the remote SSH shell has a different `PAT
 /home/user/.local/bin/vital --agent --interval 2
 ```
 
-The agent continuously emits one JSON snapshot per line. The dashboard records each host separately, shows connection failures, and reconnects when the host returns. While a host is offline, select a recorded time in its history to review past GPU readings and recorded processes. The local dashboard and local collector remain available. Edit or remove hosts in **Settings → SSH hosts**.
+The agent continuously emits one JSON snapshot per line. The dashboard records each host separately, shows connection failures, and reconnects when the host returns. While a host is offline, select a recorded time in its history to review past GPU readings and recorded processes. The local dashboard and local collector remain available. Check connections, edit, or remove hosts in **Settings → SSH hosts**. The add-host dialog links to remote installation instructions; custom executable paths belong in **Advanced**.
 
 ### Open the Dashboard from a Phone or Another Computer
 

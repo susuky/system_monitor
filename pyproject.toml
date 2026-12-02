@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vital-tui"
-version = "0.3.0"
+version = "0.3.1"
 description = "Linux 與 Windows 終端機系統資源監視器"
 readme = "README.md"
 license = { file = "LICENSE" }
