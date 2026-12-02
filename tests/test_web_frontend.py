@@ -11,7 +11,7 @@ class BrowserStateTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         setup = '''
 const assert=require('node:assert/strict');
-const {SnapshotSelection,eventInspection,selectionTarget,historyIndex,processResource,gpuSummary,readSettingsValues,settingsPatch,historySegments,resetEventFilters}=require('./sysmon/web_assets/app.js');
+const {SnapshotSelection,eventInspection,selectionTarget,historyIndex,processResource,gpuSummary,readSettingsValues,settingsPatch,historySegments,resetEventFilters,metricProcessSort}=require('./sysmon/web_assets/app.js');
 function deferred(){let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b});return{promise,resolve,reject};}
 (async()=>{
 '''
@@ -56,6 +56,19 @@ assert.equal(historyIndex([],175,'cpu'),-1);
 const search={value:'database'},gpuOnly={checked:true};
 resetEventFilters(search,gpuOnly);
 assert.equal(search.value,'');assert.equal(gpuOnly.checked,false);
+''')
+
+    def test_gpu_event_preserves_device_and_selects_gpu_processes(self):
+        self.run_script('''
+const event=eventInspection({host_id:'lab',rule:'gpu_temperature',started_at:100,context:{index:1,timestamp:120}});
+assert.deepEqual(event,{host:'lab',at:120,metric:'temperature',gpuIndex:1});
+for(const metric of ['gpu','gpu_memory','temperature'])assert.equal(metricProcessSort(metric),'gpu_memory');
+assert.equal(metricProcessSort('memory'),'memory');assert.equal(metricProcessSort('cpu'),'cpu');
+const cards=gpuSummary([{index:0,utilization:100,memory_used:31,memory_total:32,temperature:60},
+ {index:1,utilization:20,memory_used:8,memory_total:24,temperature:95}],event.gpuIndex);
+assert.equal(cards.focused.index,1);assert.equal(cards.focused.temperature,95);
+assert.equal(cards.focusedMemory.used,8);assert.equal(cards.focusedMemory.total,24);
+assert.equal(cards.highest.index,0);
 ''')
 
     def test_settings_form_preserves_another_entry_points_changes(self):

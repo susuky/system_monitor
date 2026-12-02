@@ -137,7 +137,7 @@ class Protocol {
       return result.result.value;
     };
     const state = async () => {
-      lastState = await evaluate("(() => { const q=s=>document.querySelector(s), text=s=>q(s)?.textContent.trim()||''; return {host:text('#host-title'),hostId:q('#mobile-host')?.value,status:text('#connection-status'),statusClass:q('#connection-status')?.className,context:text('#host-context'),contextHidden:q('#host-context')?.hidden,metric:q('#metrics .selected')?.dataset.metric,metrics:text('#metrics'),vram:text('#metrics [data-metric=gpu_memory]'),gpuDetails:text('#gpu-cards'),search:q('#process-search')?.value,gpuOnly:q('#gpu-only')?.checked,rows:[...document.querySelectorAll('#process-rows [data-process]')].map(r=>({pid:Number(r.dataset.process),text:r.textContent.trim()})),count:Number(text('#process-count')),timeline:Number(q('#timeline')?.value),timelineMin:Number(q('#timeline')?.min),timelineMax:Number(q('#timeline')?.max),timelineText:q('#timeline')?.getAttribute('aria-valuetext'),summary:q('#selected-summary')?.hidden?'':text('#selected-summary'),summaryHidden:q('#selected-summary')?.hidden,busy:q('#view-monitor')?.getAttribute('aria-busy')==='true',error:q('#error-banner')?.hidden?'':text('#error-banner'),width:innerWidth,scrollWidth:document.documentElement.scrollWidth,clientWidth:document.documentElement.clientWidth,view:[...document.querySelectorAll('.view')].find(e=>!e.hidden)?.id,detail:q('#process-dialog')?.open?text('#process-dialog'):'',events:text('#events-list')}; })()");
+      lastState = await evaluate("(() => { const q=s=>document.querySelector(s), text=s=>q(s)?.textContent.trim()||''; return {host:text('#host-title'),hostId:q('#mobile-host')?.value,status:text('#connection-status'),statusClass:q('#connection-status')?.className,context:text('#host-context'),contextHidden:q('#host-context')?.hidden,metric:q('#chart-legend .active')?.dataset.metric,metrics:text('#metrics'),vram:text('#metrics [data-metric=gpu_memory]'),gpuDetails:text('#gpu-cards'),search:q('#process-search')?.value,gpuOnly:q('#gpu-only')?.checked,rows:[...document.querySelectorAll('#process-rows [data-process]')].map(r=>({pid:Number(r.dataset.process),text:r.textContent.trim()})),count:Number(text('#process-count')),timeline:Number(q('#timeline')?.value),timelineMin:Number(q('#timeline')?.min),timelineMax:Number(q('#timeline')?.max),timelineText:q('#timeline')?.getAttribute('aria-valuetext'),summary:q('#selected-summary')?.hidden?'':text('#selected-summary'),summaryHidden:q('#selected-summary')?.hidden,busy:q('#view-monitor')?.getAttribute('aria-busy')==='true',error:q('#error-banner')?.hidden?'':text('#error-banner'),width:innerWidth,scrollWidth:document.documentElement.scrollWidth,clientWidth:document.documentElement.clientWidth,view:[...document.querySelectorAll('.view')].find(e=>!e.hidden)?.id,detail:q('#process-dialog')?.open?text('#process-dialog'):'',events:text('#events-list')}; })()");
       return lastState;
     };
     const waitState = (predicate, label) => eventually(async () => {
@@ -261,6 +261,31 @@ class Protocol {
     assert.doesNotMatch(returned.error, /404|Loading|載入中/i);
     checkWidth(returned);
 
+    await tap('[data-view=events]');
+    await waitState(s => s.view==='view-events', 'GPU temperature incident list');
+    const thermal = events.find(e => e.rule==='gpu_temperature' && e.context?.index===1);
+    assert.ok(thermal, 'The fixture includes a thermal incident on the other GPU');
+    await tap('[data-inspect-event="' + thermal.id + '"]');
+    const deviceIncident = await waitState(s => s.metric==='temperature' && !s.busy && /GPU 1/.test(s.summary), 'GPU-specific thermal replay');
+    assert.match(deviceIncident.summary, /95\.0 °C/, 'The event uses GPU 1 temperature, not another card maximum');
+    assert.match(deviceIncident.vram, /GPU 1/);
+    assert.match(deviceIncident.vram, /1\.0 GiB \/ 32\.0 GiB/);
+    assert.deepEqual(deviceIncident.rows.map(r=>r.pid), [4201], 'Only the affected GPU processes are selected');
+    const deviceColumn = await evaluate("document.querySelector('.process-panel').dataset.resource");
+    assert.equal(deviceColumn, 'gpu_memory', 'Thermal investigations show GPU process memory on phones');
+    const tempAxis = await evaluate("[...document.querySelectorAll('#history-chart text')].map(e=>e.textContent)");
+    assert.ok(tempAxis.every(label=>label.endsWith('°C')), 'Temperature has its own units');
+    await tap('#chart-legend [data-metric=cpu]');
+    const sameTimeCpu = await waitState(s => s.metric==='cpu' && !s.busy && s.rows.length>1, 'same-time CPU attribution');
+    assert.equal(sameTimeCpu.timeline, deviceIncident.timeline);
+    await tap('#chart-legend [data-metric=gpu]');
+    const sameDevice = await waitState(s => s.metric==='gpu' && !s.busy && s.rows.length===1, 'same GPU after metric change');
+    assert.equal(sameDevice.rows[0].pid,4201);
+    await tap('#device-filter');
+    await waitState(s => !s.busy && s.rows.length>1, 'clear device filter');
+    await tap('#return-live');
+    await waitState(s => /online/.test(s.statusClass) && !s.busy && s.summaryHidden, 'return from device incident');
+
     let oldHistory = null;
     if (config.oldPeak) {
       await tap('[data-view=events]');
@@ -286,6 +311,9 @@ class Protocol {
     assert.equal(remote.count, 0, 'Offline live view has no stale process rows');
     await tap('[data-view=events]');
     await waitState(s => s.view==='view-events', 'offline incident list');
+    const eventScope=await state();
+    assert.match(eventScope.events,/lab-node/);
+    assert.doesNotMatch(eventScope.events,/ai-workstation|empty-node/, 'A host switch scopes the event list');
     const offline = events.find(e => e.rule==='host_offline' && e.host_id==='lab-node');
     assert.ok(offline, 'The fixture records the offline incident');
     const delayResponse = await fetch(new URL('/__fixture__/delay', config.url), {
@@ -325,6 +353,10 @@ class Protocol {
 
     await tap('[data-view=events]');
     await waitState(s => s.view==='view-events', 'missing-history incident list');
+    await tap('#event-host');
+    await key('Home', 'Home', 36);
+    await key('Enter', 'Enter', 13);
+    await waitState(s => s.events.includes('empty-node') && s.events.includes('ai-workstation'), 'all-host event scope');
     const emptyEvent = events.find(e => e.rule==='host_offline' && e.host_id==='empty-node');
     assert.ok(emptyEvent, 'The fixture includes an offline host without any stored snapshots');
     await tap('[data-inspect-event="' + emptyEvent.id + '"]');

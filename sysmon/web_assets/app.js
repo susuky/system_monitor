@@ -23,7 +23,7 @@ class SnapshotSelection {
 }
 function eventInspection(event) {
   const metric=event.rule==='gpu_temperature'?'temperature':event.rule==='gpu_idle'?'gpu':event.rule==='host_offline'?'cpu':event.rule;
-  return {host:event.host_id,at:event.context?.timestamp??event.started_at,metric:metric||'cpu'};
+  return {host:event.host_id,at:event.context?.timestamp??event.started_at,metric:metric||'cpu',...(event.rule?.startsWith('gpu')&&Number.isInteger(event.context?.index)?{gpuIndex:event.context.index}:{})};
 }
 function selectionTarget(state) {
   const pending=state.pendingSelection;
@@ -34,11 +34,14 @@ function historyIndex(rows, at, metric) {
   const stamp=row=>row[metric+'_max_at']??row.timestamp;
   return rows.reduce((best,row,index)=>Math.abs(stamp(row)-at)<Math.abs(stamp(rows[best])-at)?index:best,0);
 }
+function metricProcessSort(metric) {
+  return metric==='memory'?'memory':['gpu','gpu_memory','temperature'].includes(metric)?'gpu_memory':'cpu';
+}
 function processResource(sort,metric) {
   if(['cpu','memory','gpu_memory'].includes(sort))return sort;
   return metric==='memory'?'memory':['gpu','gpu_memory','temperature'].includes(metric)?'gpu_memory':'cpu';
 }
-function gpuSummary(gpus=[]) {
+function gpuSummary(gpus=[],focusedIndex=null) {
   const known=n=>typeof n==='number'&&Number.isFinite(n);
   const busiest=gpus.filter(g=>known(g.utilization)).reduce((best,g)=>!best||g.utilization>best.utilization?g:best,null);
   const dedicated=gpus.filter(g=>!g.memory_shared);
@@ -48,7 +51,7 @@ function gpuSummary(gpus=[]) {
   const complete=readings.length>0&&readings.every(g=>known(g.percent));
   const total=readings.length&&readings.every(g=>known(g.total)&&g.total>0)?readings.reduce((n,g)=>n+g.total,0):null;
   const used=complete?readings.reduce((n,g)=>n+g.used,0):null;
-  return {busiest,highest,complete,dedicated:readings.length,total:{used,total,percent:complete?100*used/total:null}};
+  return {busiest,highest,focused:gpus.find(g=>g.index===focusedIndex)||null,focusedMemory:readings.find(g=>g.index===focusedIndex)||null,complete,dedicated:readings.length,total:{used,total,percent:complete?100*used/total:null}};
 }
 function historySegments(rows,metric,gap) {
   const segments=[];let current=[];
@@ -88,7 +91,7 @@ function settingsPatch(values,baseline) {
   if(Object.keys(thresholds).length)patch.thresholds=thresholds;
   return patch;
 }
-if(typeof module!=='undefined'&&module.exports)module.exports={SnapshotSelection,eventInspection,selectionTarget,historyIndex,processResource,gpuSummary,readSettingsValues,settingsPatch,historySegments,resetEventFilters};
+if(typeof module!=='undefined'&&module.exports)module.exports={SnapshotSelection,eventInspection,selectionTarget,historyIndex,processResource,gpuSummary,readSettingsValues,settingsPatch,historySegments,resetEventFilters,metricProcessSort};
 if(typeof document!=='undefined') {
 const $ = (selector) => document.querySelector(selector);
 const $$ = (selector) => [...document.querySelectorAll(selector)];
@@ -98,9 +101,9 @@ const pct = (n) => finite(n) ? n.toFixed(1) : '—';
 const size = (n) => { if (!finite(n)) return '—'; const units=['B','KiB','MiB','GiB','TiB']; let i=0; while (n>=1024 && i<units.length-1) {n/=1024;i++;} return `${n.toFixed(i ? 1 : 0)} ${units[i]}`; };
 const max = (values) => values.filter(finite).length ? Math.max(...values.filter(finite)) : null;
 const sum = (values) => values.filter(finite).length ? values.reduce((a,b) => a+(finite(b)?b:0),0) : null;
-const state = {host:'local',view:'monitor',seconds:3600,metric:'cpu',series:[],range:null,live:null,at:null,selected:null,processes:[],offset:0,settings:null,hosts:[],events:[],language:'zh-TW',generation:0,processRequest:0,historyRequest:0,selectionPending:false,pendingSelection:null,selectionPeak:false,historyUntil:null,errors:{}};
+const state = {host:'local',view:'monitor',seconds:3600,metric:'cpu',series:[],range:null,live:null,at:null,selected:null,processes:[],offset:0,settings:null,hosts:[],events:[],eventHost:'',language:'zh-TW',generation:0,processRequest:0,historyRequest:0,selectionPending:false,pendingSelection:null,selectionPeak:false,selectedGpu:null,historyUntil:null,errors:{}};
 const words = {
-  skip:['跳至內容','Skip to content'],monitor:['監控','Monitor'],events:['事件','Events'],settings:['設定','Settings'],hosts:['主機','Hosts'],history:['歷史','History'],export:['匯出 CSV','Export CSV'],returnLive:['返回即時','Back to live'],sample:['歷史取樣','History sample'],storageNetwork:['磁碟與網路','Storage & network'],processes:['程序','Processes'],process:['程序','Process'],user:['使用者','User'],state:['狀態','Status'],previous:['上一頁','Previous'],next:['下一頁','Next'],activeOnly:['僅顯示進行中','Active only'],collection:['取樣與歷史','Collection & history'],language:['語言','Language'],refreshSeconds:['更新間隔（秒）','Refresh interval (seconds)'],recordSeconds:['記錄間隔（秒）','Record interval (seconds)'],retention:['保留天數','Retention (days)'],recordHistory:['記錄歷史','Record history'],alertRules:['警報條件','Alert rules'],enableAlerts:['啟用警報','Enable alerts'],sustainSeconds:['持續時間（秒）','Sustained for (seconds)'],gpuTemp:['GPU 溫度 °C','GPU temperature °C'],diskPercent:['磁碟使用率 %','Disk usage %'],gpuIdle:['GPU 閒置門檻 %','GPU idle threshold %'],idleSeconds:['占用 VRAM 且閒置（秒）','VRAM allocated while idle (seconds)'],save:['儲存','Save'],saved:['已儲存','Saved'],sshHosts:['SSH 主機','SSH hosts'],addHost:['新增主機','Add host'],editHost:['編輯主機','Edit host'],hostName:['名稱','Name'],sshTarget:['SSH 連線','SSH target'],agentCommand:['Agent 指令','Agent command'],cancel:['取消','Cancel'],connect:['連線','Connect'],command:['命令','Command'],copy:['複製','Copy'],copied:['已複製','Copied'],copyManual:['請選取命令後複製','Select the command to copy'],online:['即時','Live'],offline:['離線','Offline'],connecting:['連線中','Connecting'],recording:['記錄中','Recording'],recordOff:['歷史已暫停','Recording paused'],noGPU:['未偵測到 GPU','No GPU detected'],noLiveData:['尚無即時資料','No live data'],shared:['共用系統 RAM','Shared system RAM'],threads:['執行緒','threads'],devices:['張','devices'],receive:['網路接收','Network receive'],send:['網路傳送','Network send'],read:['磁碟讀取','Disk read'],write:['磁碟寫入','Disk write'],noProcesses:['沒有符合條件的程序','No matching processes'],loading:['載入中…','Loading…'],search:['搜尋程序、PID、使用者','Search process, PID, user'],nameSort:['名稱 A–Z','Name A–Z'],allProcesses:['所有程序','All processes'],topProcesses:['歷史高用量與 GPU 程序','Recorded top consumers & GPU processes'],noHistory:['尚無取樣；記錄中','No samples yet; recording'],recordDisabled:['歷史記錄已關閉','History recording is off'],disabled:['停用','Off'],noEvents:['目前沒有事件','No events'],active:['進行中','Active'],resolved:['已恢復','Recovered'],ack:['標為已讀','Mark read'],acked:['已讀','Read'],viewSample:['回看','Inspect'],edit:['編輯','Edit'],remove:['移除','Remove'],noHosts:['尚未新增遠端主機','No remote hosts added'],close:['關閉','Close'],refresh:['重新整理','Refresh'],peak:['尖峰','Peak'],selectedTime:['回看時間','Snapshot'],parent:['父程序','Parent PID'],started:['啟動時間','Started'],priority:['優先權','Priority'],gpuMemory:['顯存','VRAM'],disconnected:['無法連線至 Vital，正在重新連線。','Cannot reach Vital. Reconnecting.'],stale:['資料已過期','Stale data'],error:['錯誤','Error'],threshold:['門檻','Threshold'],cpu:['CPU 持續高負載','Sustained CPU load'],memory:['RAM 接近滿載','RAM pressure'],gpu_memory:['VRAM 接近滿載','VRAM pressure'],gpu_temperature:['GPU 溫度過高','GPU temperature'],disk:['磁碟空間不足','Disk capacity'],gpu_idle:['GPU 占用顯存且閒置','GPU idle with VRAM allocated'],host_offline:['主機離線','Host offline'],duration:['持續','Duration'],navigation:['主要導覽','Main navigation'],processSort:['程序排序','Sort processes'],missingEventSample:['這個事件時間沒有歷史紀錄。','No history was recorded at this event time.'],total:['總量','Total'],available:['可用','Free'],highestKnown:['已知最高','Highest known'],current:['最新','Latest'],recoveredValue:['恢復時','At recovery'],filtersCleared:['已清除程序篩選，顯示事件當時用量。','Process filters cleared for this event.']
+  skip:['跳至內容','Skip to content'],monitor:['監控','Monitor'],events:['事件','Events'],settings:['設定','Settings'],hosts:['主機','Hosts'],history:['歷史','History'],export:['匯出 CSV','Export CSV'],returnLive:['返回即時','Back to live'],sample:['歷史取樣','History sample'],storageNetwork:['磁碟與網路','Storage & network'],processes:['程序','Processes'],process:['程序','Process'],user:['使用者','User'],state:['狀態','Status'],previous:['上一頁','Previous'],next:['下一頁','Next'],activeOnly:['僅顯示進行中','Active only'],collection:['取樣與歷史','Collection & history'],language:['語言','Language'],refreshSeconds:['更新間隔（秒）','Refresh interval (seconds)'],recordSeconds:['記錄間隔（秒）','Record interval (seconds)'],retention:['保留天數','Retention (days)'],recordHistory:['記錄歷史','Record history'],alertRules:['警報條件','Alert rules'],enableAlerts:['啟用警報','Enable alerts'],sustainSeconds:['持續時間（秒）','Sustained for (seconds)'],gpuTemp:['GPU 溫度 °C','GPU temperature °C'],diskPercent:['磁碟使用率 %','Disk usage %'],gpuIdle:['GPU 閒置門檻 %','GPU idle threshold %'],idleSeconds:['占用 VRAM 且閒置（秒）','VRAM allocated while idle (seconds)'],save:['儲存','Save'],saved:['已儲存','Saved'],sshHosts:['SSH 主機','SSH hosts'],addHost:['新增主機','Add host'],editHost:['編輯主機','Edit host'],hostName:['名稱','Name'],sshTarget:['SSH 連線','SSH target'],agentCommand:['Agent 指令','Agent command'],cancel:['取消','Cancel'],connect:['連線','Connect'],command:['命令','Command'],copy:['複製','Copy'],copied:['已複製','Copied'],copyManual:['請選取命令後複製','Select the command to copy'],online:['即時','Live'],offline:['離線','Offline'],connecting:['連線中','Connecting'],recording:['記錄中','Recording'],recordOff:['歷史已暫停','Recording paused'],noGPU:['未偵測到 GPU','No GPU detected'],noLiveData:['尚無即時資料','No live data'],shared:['共用系統 RAM','Shared system RAM'],threads:['執行緒','threads'],devices:['張','devices'],receive:['網路接收','Network receive'],send:['網路傳送','Network send'],read:['磁碟讀取','Disk read'],write:['磁碟寫入','Disk write'],noProcesses:['沒有符合條件的程序','No matching processes'],loading:['載入中…','Loading…'],search:['搜尋程序、PID、使用者','Search process, PID, user'],nameSort:['名稱 A–Z','Name A–Z'],allProcesses:['所有程序','All processes'],topProcesses:['歷史高用量與 GPU 程序','Recorded top consumers & GPU processes'],noHistory:['尚無取樣；記錄中','No samples yet; recording'],recordDisabled:['歷史記錄已關閉','History recording is off'],disabled:['停用','Off'],noEvents:['目前沒有事件','No events'],allHosts:['所有主機','All hosts'],active:['進行中','Active'],resolved:['已恢復','Recovered'],ack:['標為已讀','Mark read'],acked:['已讀','Read'],viewSample:['回看','Inspect'],edit:['編輯','Edit'],remove:['移除','Remove'],noHosts:['尚未新增遠端主機','No remote hosts added'],close:['關閉','Close'],refresh:['重新整理','Refresh'],peak:['尖峰','Peak'],selectedTime:['回看時間','Snapshot'],parent:['父程序','Parent PID'],started:['啟動時間','Started'],priority:['優先權','Priority'],gpuMemory:['顯存','VRAM'],disconnected:['無法連線至 Vital，正在重新連線。','Cannot reach Vital. Reconnecting.'],stale:['資料已過期','Stale data'],error:['錯誤','Error'],threshold:['門檻','Threshold'],cpu:['CPU 持續高負載','Sustained CPU load'],memory:['RAM 接近滿載','RAM pressure'],gpu_memory:['VRAM 接近滿載','VRAM pressure'],gpu_temperature:['GPU 溫度過高','GPU temperature'],disk:['磁碟空間不足','Disk capacity'],gpu_idle:['GPU 占用顯存且閒置','GPU idle with VRAM allocated'],host_offline:['主機離線','Host offline'],duration:['持續','Duration'],navigation:['主要導覽','Main navigation'],processSort:['程序排序','Sort processes'],missingEventSample:['這個事件時間沒有歷史紀錄。','No history was recorded at this event time.'],total:['總量','Total'],available:['可用','Free'],highestKnown:['已知最高','Highest known'],current:['最新','Latest'],recoveredValue:['恢復時','At recovery'],filtersCleared:['已清除程序篩選，顯示事件當時用量。','Process filters cleared for this event.']
 };
 const t = (key) => words[key]?.[state.language==='en'?1:0] ?? key;
 const time = (stamp,full=false) => finite(stamp) ? new Date(stamp*1000).toLocaleString(state.language,{...(full ? {month:'2-digit',day:'2-digit'}:{}),hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false}) : '—';
@@ -128,12 +131,12 @@ function language() {
   $('#timeline').setAttribute('aria-label',t('sample')); $('#history-chart').setAttribute('aria-label',t('history'));
 }
 function metrics(snapshot) {
-  const sample=snapshot||{}, cpu=sample.cpu||{}, memory=sample.memory||{}, gpus=sample.gpus||[], summary=gpuSummary(gpus), highest=summary.highest;
+  const sample=snapshot||{}, cpu=sample.cpu||{}, memory=sample.memory||{}, gpus=sample.gpus||[], summary=gpuSummary(gpus,state.selectedGpu), highest=summary.focusedMemory||summary.highest,busiest=summary.focused||summary.busiest;
   const values=[
     ['cpu',cpu.percent,`${cpu.logical??'—'} ${t('threads')} · ${finite(cpu.frequency_mhz)?(cpu.frequency_mhz/1000).toFixed(2)+' GHz':'—'}`,'CPU'],
     ['memory',memory.percent,`${size(memory.used)} / ${size(memory.total)}`,'RAM'],
-    ['gpu',summary.busiest?.utilization,gpus.length?`${gpus.length} ${t('devices')} · ${pct(summary.busiest?.temperature)} °C`:t(snapshot?'noGPU':'noLiveData'),summary.busiest?`GPU · ${summary.busiest.index}`:'GPU'],
-    ['gpu_memory',highest?.percent,highest?`${size(highest.used)} / ${size(highest.total)}`:summary.dedicated?'—':gpus.length?t('shared'):'—',highest?`VRAM · GPU ${highest.index}${summary.complete?'':' · '+t('highestKnown')}`:'VRAM']
+    ['gpu',busiest?.utilization,gpus.length?`${gpus.length} ${t('devices')} · ${pct(busiest?.temperature)} °C`:t(snapshot?'noGPU':'noLiveData'),busiest?`GPU · ${busiest.index}`:'GPU'],
+    ['gpu_memory',highest?.percent,highest?`${size(highest.used)} / ${size(highest.total)}`:summary.dedicated?'—':gpus.length?t('shared'):'—',highest?`VRAM · GPU ${highest.index}${summary.complete||summary.focusedMemory?'':' · '+t('highestKnown')}`:'VRAM']
   ];
   $('#metrics').innerHTML=values.map(([key,value,detail,label])=>`<button class="metric ${key} ${key===state.metric?'selected':''}" data-metric="${key}" aria-pressed="${key===state.metric}"><span class="metric-label">${esc(label)}<span>${state.at?t('history'):''}</span></span><div class="metric-number ${value>=95&&key!=='cpu'&&key!=='gpu'?'warning':''}">${pct(value)}<small>%</small></div><div class="metric-detail">${esc(detail)}</div>${key==='gpu_memory'&&summary.dedicated>1?`<div class="metric-total"><span>${t('total')} <strong>${pct(summary.total.percent)}%</strong></span><span>${size(summary.total.used)} / ${size(summary.total.total)}</span></div>`:''}<div class="metric-track"><span class="metric-fill" data-width="${Math.max(0,Math.min(100,value||0))}"></span></div></button>`).join('');
   $$('.metric-fill').forEach(el=>el.style.width=el.dataset.width+'%');
@@ -142,7 +145,7 @@ function renderResources(snapshot) {
   metrics(snapshot);
   const sample=snapshot||{},gpus=sample.gpus||[];
   $('#gpu-count').textContent=gpus.length?`${gpus.length} ${t('devices')}`:'';
-  $('#gpu-cards').innerHTML=gpus.length?gpus.map(g=>`<div class="gpu-row"><div class="gpu-head"><div class="gpu-name"><span class="gpu-index">${g.index}</span>${esc(g.name)}</div><span class="gpu-percent">${pct(g.utilization)}<small>%</small></span></div><div class="gpu-meter"><span data-width="${finite(g.memory_used)&&g.memory_total?Math.min(100,100*g.memory_used/g.memory_total):0}"></span></div><div class="gpu-metadata"><span>${g.memory_shared?t('shared'):`VRAM ${size(g.memory_used)} / ${size(g.memory_total)} · ${t('available')} ${size(finite(g.memory_used)&&finite(g.memory_total)?Math.max(0,g.memory_total-g.memory_used):null)}`}</span><span>${pct(g.temperature)} °C · ${pct(g.power_watts)} W</span></div></div>`).join(''):`<div class="empty-state">${t(snapshot?'noGPU':'noLiveData')}</div>`;
+  $('#gpu-cards').innerHTML=gpus.length?gpus.map(g=>`<div class="gpu-row ${g.index===state.selectedGpu?'selected':''}"><div class="gpu-head"><div class="gpu-name"><span class="gpu-index">${g.index}</span>${esc(g.name)}</div><span class="gpu-percent">${pct(g.utilization)}<small>%</small></span></div><div class="gpu-meter"><span data-width="${finite(g.memory_used)&&g.memory_total?Math.min(100,100*g.memory_used/g.memory_total):0}"></span></div><div class="gpu-metadata"><span>${g.memory_shared?t('shared'):`VRAM ${size(g.memory_used)} / ${size(g.memory_total)} · ${t('available')} ${size(finite(g.memory_used)&&finite(g.memory_total)?Math.max(0,g.memory_total-g.memory_used):null)}`}</span><span>${pct(g.temperature)} °C · ${pct(g.power_watts)} W</span></div></div>`).join(''):`<div class="empty-state">${t(snapshot?'noGPU':'noLiveData')}</div>`;
   $$('.gpu-meter span').forEach(el=>el.style.width=el.dataset.width+'%');
   const net=(sample.network||[]).filter(n=>n.up!==false), disks=sample.disk_throughput||{}, counters=[['receive',sum(net.map(n=>n.recv_rate))],['send',sum(net.map(n=>n.send_rate))],['read',disks.read_rate],['write',disks.write_rate]];
   $('#io-stats').innerHTML='<div class="io-counters">'+counters.map(([key,value])=>`<div class="io-counter"><span>${t(key)}</span><strong>${sample.timestamp?size(value):'—'}<small> /s</small></strong></div>`).join('')+'</div>'+(sample.disks||[]).slice(0,5).map(d=>`<div class="disk-row"><span class="disk-name" title="${esc(d.device)}">${esc(d.mountpoint||d.device)}</span><span class="disk-meter"><span data-width="${Math.min(100,d.percent||0)}"></span></span><span class="disk-size ${d.percent>=90?'warning':''}">${pct(d.percent)}% · ${size(d.free)}</span></div>`).join('');
@@ -150,10 +153,11 @@ function renderResources(snapshot) {
 }
 function renderHosts() {
   const selected=state.hosts.find(h=>h.id===state.host);
-  $('#host-title').textContent=selected?.name||state.host;
+  $('#host-title').textContent=state.view==='monitor'?(selected?.name||state.host):t(state.view);
+  $('#connection-status').hidden=state.view!=='monitor';$('#updated-time').hidden=state.view!=='monitor';$('#mobile-host').hidden=state.view!=='monitor';
   const status=selected?.status||'connecting';
   $('#connection-status').className='status '+(state.at?'historical':status); $('#connection-status').textContent=state.selectionPending?t('loading'):state.at?t('history'):t(status);
-  $('#host-context').hidden=!state.at;$('#host-context').textContent=state.at?time(state.at,true):'';
+  $('#host-context').hidden=state.view!=='monitor'||!state.at;$('#host-context').textContent=state.at?time(state.at,true):'';
   $('#updated-time').textContent=time(selected?.last_seen);
   const focused=document.activeElement?.dataset.host;
   $('#host-list').innerHTML=state.hosts.map(h=>`<button class="host-button ${h.id===state.host?'active':''}" data-host="${esc(h.id)}" aria-pressed="${h.id===state.host}"><span class="dot ${h.status}"></span><span class="host-name">${esc(h.name)}</span><small>${finite(h.cpu)?Math.round(h.cpu)+'%':''}</small></button>`).join('');
@@ -215,8 +219,8 @@ function renderSelectedSummary() {
   const summary=$('#selected-summary');
   summary.hidden=!state.at;
   if(!state.at){summary.textContent='';return;}
-  const sample=state.selected||{},gpus=sample.gpus||[],value=({cpu:sample.cpu?.percent,memory:sample.memory?.percent,gpu:max(gpus.map(g=>g.utilization)),gpu_memory:gpuSummary(gpus).highest?.percent,disk:max((sample.disks||[]).map(d=>d.percent)),temperature:max(gpus.map(g=>g.temperature))})[state.metric];
-  summary.innerHTML=`<span>${t('selectedTime')} <strong>${esc(time(state.at,true))}</strong></span><span>${state.selectionPeak?t('peak')+' ':''}${names[state.metric]} <strong>${pct(value)}${state.metric==='temperature'?' °C':'%'}</strong></span>`;
+  const sample=state.selected||{},gpus=(sample.gpus||[]).filter(g=>state.selectedGpu===null||g.index===state.selectedGpu),value=({cpu:sample.cpu?.percent,memory:sample.memory?.percent,gpu:max(gpus.map(g=>g.utilization)),gpu_memory:gpuSummary(gpus).highest?.percent,disk:max((sample.disks||[]).map(d=>d.percent)),temperature:max(gpus.map(g=>g.temperature))})[state.metric];
+  summary.innerHTML=`<span>${t('selectedTime')} <strong>${esc(time(state.at,true))}</strong></span><span>${state.selectionPeak?t('peak')+' ':''}${names[state.metric]}${state.selectedGpu!==null&&metricProcessSort(state.metric)==='gpu_memory'?' · GPU '+state.selectedGpu:''} <strong>${pct(value)}${state.metric==='temperature'?' °C':'%'}</strong></span>`;
 }
 function stateConnection(data) {
   const host=state.hosts.find(h=>h.id===state.host),age=host?.last_seen?(Date.now()/1000-host.last_seen):0;
@@ -231,7 +235,7 @@ const selection=new SnapshotSelection({
     renderHosts();
   },
   onCommit({snapshot,processes},request){
-    banner('');state.at=request.live?null:snapshot.snapshot.timestamp;state.selected=request.live?null:snapshot.snapshot;state.selectionPeak=request.peak;
+    banner('');state.at=request.live?null:snapshot.snapshot.timestamp;state.selected=request.live?null:snapshot.snapshot;state.selectionPeak=request.peak;state.selectedGpu=request.live?null:request.gpuIndex??null;
     if(request.live){state.live=snapshot.snapshot;state.hosts=snapshot.hosts;state.historyUntil=null;stateConnection(snapshot);}
     else if(state.historyUntil===null)state.historyUntil=state.range?.until??null;
     state.metric=request.metric;state.offset=0;
@@ -240,13 +244,13 @@ const selection=new SnapshotSelection({
     renderSelectedSummary();
   }
 });
-async function selectSample(index,at=null,{exact=at!==null,metric=state.metric}={}) {
+async function selectSample(index,at=null,{exact=at!==null,metric=state.metric,gpuIndex=null}={}) {
   if(!state.series.length&&at===null)return;
   const row=state.series[Math.max(0,Math.min(state.series.length-1,index))],selectedAt=at??row[metric+'_max_at']??row.timestamp;
-  const request={host:state.host,at:selectedAt,metric,peak:at===null,exact,sort:metric==='memory'?'memory':metric==='gpu_memory'?'gpu_memory':'cpu'};
+  const request={host:state.host,at:selectedAt,metric,gpuIndex,peak:at===null,exact,sort:metricProcessSort(metric)};
   try{return await selection.load(request,{
     snapshot:()=>api('/api/snapshot?'+query({host:request.host,at:request.at})),
-    processes:()=>api('/api/processes?'+query({host:request.host,at:request.at,sort:request.sort,q:$('#process-search').value,gpu:$('#gpu-only').checked?'1':'0',offset:0,limit:25}))
+    processes:()=>api('/api/processes?'+query({host:request.host,at:request.at,...(gpuIndex!==null&&request.sort==='gpu_memory'?{gpu_index:gpuIndex}:{}),sort:request.sort,q:$('#process-search').value,gpu:$('#gpu-only').checked?'1':'0',offset:0,limit:25}))
   });}catch(error){if(error.code==='NO_EVENT_SAMPLE'||error.status===404)throw new Error(t('missingEventSample'));throw error;}
 }
 async function backToLive() {
@@ -266,7 +270,7 @@ async function inspectEvent(event) {
   resetEventFilters($('#process-search'),$('#gpu-only'));
   if(!await switchHost(target.host,{at:target.at}))return;
   state.metric=names[target.metric]?target.metric:'cpu';showView('monitor');
-  if(await selectSample(historyIndex(state.series,target.at,state.metric),target.at,{exact:event.rule!=='host_offline'})&&filtered)toast(t('filtersCleared'));
+  if(await selectSample(historyIndex(state.series,target.at,state.metric),target.at,{exact:event.rule!=='host_offline',gpuIndex:target.gpuIndex??null})&&filtered)toast(t('filtersCleared'));
 }
 async function loadState() {
   const generation=state.generation, data=await api('/api/state?'+query());
@@ -284,12 +288,16 @@ async function loadProcesses() {
   const generation=state.generation,request=++state.processRequest;
   const args={q:$('#process-search').value,sort:$('#process-sort').value,offset:state.offset,limit:25,gpu:$('#gpu-only').checked?'1':'0'};
   if(state.at)args.at=state.at;
+  if(state.selectedGpu!==null&&metricProcessSort(state.metric)==='gpu_memory')args.gpu_index=state.selectedGpu;
   const data=await api('/api/processes?'+query(args));
   if(generation!==state.generation||request!==state.processRequest)return;
   if(state.offset>=data.total&&state.offset>0){state.offset=Math.max(0,Math.floor((data.total-1)/25)*25);return loadProcesses();}
   renderProcesses(data);
 }
 function updateProcessResource() {
+  const device=$('#device-filter'),active=state.selectedGpu!==null&&metricProcessSort(state.metric)==='gpu_memory';
+  device.hidden=!active;device.textContent=active?`GPU ${state.selectedGpu} ×`:'';
+  device.setAttribute('aria-label',state.language==='en'?`Clear GPU ${state.selectedGpu} filter`:`清除 GPU ${state.selectedGpu} 篩選`);
   $('.process-panel').dataset.resource=processResource($('#process-sort').value,state.metric);
 }
 function renderProcesses(data) {
@@ -317,7 +325,11 @@ function eventTitle(event) {const resource=event.rule.startsWith('gpu')?'GPU '+(
 function renderEvents() {
   const active=state.events.filter(e=>e.status==='active'&&!e.acknowledged).length;
   $('#event-count').textContent=active;$('#event-count').hidden=!active;
-  const rows=state.events.filter(e=>!$('#active-events').checked||e.status==='active').sort((a,b)=>{const rank=e=>e.status!=='active'?0:e.acknowledged?1:e.severity==='critical'?3:2;return rank(b)-rank(a)||b.started_at-a.started_at;});
+  const hostNames=new Map([...state.events.map(e=>[e.host_id,e.host_id]),...state.hosts.map(h=>[h.id,h.name])]);
+  const scope=$('#event-host'),options=`<option value="">${t('allHosts')}</option>`+[...hostNames].map(([id,name])=>`<option value="${esc(id)}">${esc(name)}</option>`).join('');
+  if(scope.innerHTML!==options)scope.innerHTML=options;
+  scope.value=state.eventHost;scope.setAttribute('aria-label',t('hosts'));
+  const rows=state.events.filter(e=>(!state.eventHost||e.host_id===state.eventHost)&&(!$('#active-events').checked||e.status==='active')).sort((a,b)=>{const rank=e=>e.status!=='active'?0:e.acknowledged?1:e.severity==='critical'?3:2;return rank(b)-rank(a)||b.started_at-a.started_at;});
   $('#events-list').innerHTML=rows.length?rows.map(e=>{
     const ctx=e.context||{}, processes=ctx.processes||ctx.top_processes||[], culprit=processes[0]||ctx.process||null;
     const detail=ctx.error||(culprit?`${culprit.name||''} · PID ${culprit.pid}${finite(culprit.cpu)?' · CPU '+pct(culprit.cpu)+'%':''} · ${e.rule.startsWith('gpu')?'VRAM':'RAM'} ${size(culprit.memory)}`:'');
@@ -329,10 +341,10 @@ async function loadSettings(){state.settings=await api('/api/settings');state.la
 function fillSettings(){const form=$('#settings-form');for(const element of form.elements){if(!element.name)continue;const value=element.name.startsWith('threshold_')?state.settings.thresholds[element.name.slice(10)]:state.settings[element.name];if(element.type==='checkbox')element.checked=Boolean(value);else element.value=value??'';}state.settingsBaseline=readSettingsValues(form);}
 function renderConfiguredHosts(){const hosts=state.settings?.fleet||[];$('#configured-hosts').innerHTML=hosts.length?hosts.map(h=>`<div class="configured-host"><div><strong>${esc(h.name)}</strong><code>${esc(h.target)}</code></div><div class="configured-actions"><button class="text-button" data-edit-host="${esc(h.id)}">${t('edit')}</button><button class="text-button danger-button" data-remove-host="${esc(h.id)}">${t('remove')}</button></div></div>`).join(''):`<div class="empty-state">${t('noHosts')}</div>`;}
 function hostDialog(id=null){const host=state.settings?.fleet.find(h=>h.id===id);const form=$('#host-form');form.reset();form.elements.id.value=id||'';for(const key of ['name','target','command'])if(host)form.elements[key].value=host[key];$('#host-dialog-title').textContent=t(id?'editHost':'addHost');$('#host-error').textContent='';$('#host-dialog').showModal();}
-function showView(view){state.view=view;renderBanner();$$('.view').forEach(el=>el.hidden=el.id!=='view-'+view);$$('[data-view]').forEach(el=>el.classList.toggle('active',el.dataset.view===view));if(view==='monitor')renderHistory();if(view==='settings')loadSettings().catch(e=>banner(e.message));if(view==='events')loadEvents().catch(e=>banner(e.message));}
+function showView(view){state.view=view;renderBanner();renderHosts();$$('.view').forEach(el=>el.hidden=el.id!=='view-'+view);$$('[data-view]').forEach(el=>el.classList.toggle('active',el.dataset.view===view));if(view==='monitor')renderHistory();if(view==='settings')loadSettings().catch(e=>banner(e.message));if(view==='events')loadEvents().catch(e=>banner(e.message));}
 async function switchHost(id,{at=null}={}){
-  clearTimeout(timelineTimer);banner('');banner('','history');selection.cancel();state.host=id;const generation=++state.generation;
-  state.at=null;state.selected=null;state.live=null;state.offset=0;state.series=[];state.range=null;
+  clearTimeout(timelineTimer);banner('');banner('','history');selection.cancel();state.host=id;state.eventHost=id;renderEvents();const generation=++state.generation;
+  state.at=null;state.selected=null;state.selectedGpu=null;state.live=null;state.offset=0;state.series=[];state.range=null;
   state.historyUntil=at===null?null:Math.min(Date.now()/1000,at+state.seconds/2);
   renderSelectedSummary();renderResources(null);renderProcesses({rows:[],total:0,timestamp:null});renderHistory();renderHosts();
   await Promise.all([loadState(),loadHistory(),loadProcesses()]);
@@ -345,9 +357,9 @@ document.addEventListener('click', async(event)=>{
     if(target.dataset.view)showView(target.dataset.view);
     if(target.dataset.host)await switchHost(target.dataset.host);
     if(target.dataset.metric){
-      const metric=target.dataset.metric,{at,exact}=selectionTarget(state);
-      if(at!==null)await selectSample(historyIndex(state.series,at,metric),at,{metric,exact});
-      else{state.metric=metric;if(state.pendingSelection?.live)state.pendingSelection.metric=metric;metrics(state.live);renderHistory();updateProcessResource();}
+      const metric=target.dataset.metric,{at,exact}=selectionTarget(state),gpuIndex=state.pendingSelection?.gpuIndex??state.selectedGpu;
+      if(at!==null)await selectSample(historyIndex(state.series,at,metric),at,{metric,exact,gpuIndex});
+      else{state.metric=metric;if(state.pendingSelection?.live)state.pendingSelection.metric=metric;metrics(state.live);renderHistory();$('#process-sort').value=metricProcessSort(metric);state.offset=0;updateProcessResource();await loadProcesses();}
     }
     if(target.dataset.seconds){const {at}=selectionTarget(state);state.seconds=Number(target.dataset.seconds);state.historyUntil=at===null?null:Math.min(Date.now()/1000,at+state.seconds/2);$$('[data-seconds]').forEach(el=>el.classList.toggle('active',el===target));await loadHistory();}
     if(target.dataset.ack){await api(`/api/events/${target.dataset.ack}/ack`,{});await loadEvents();}
@@ -367,6 +379,8 @@ let searchTimer;
 $('#process-search').addEventListener('input',()=>{clearTimeout(searchTimer);state.offset=0;searchTimer=setTimeout(()=>loadProcesses().catch(e=>banner(e.message)),180);});
 for(const id of ['process-sort','gpu-only'])$('#'+id).addEventListener('change',()=>{state.offset=0;loadProcesses().catch(e=>banner(e.message));});
 $('#active-events').addEventListener('change',renderEvents);
+$('#event-host').addEventListener('change',()=>{state.eventHost=$('#event-host').value;renderEvents();});
+$('#device-filter').addEventListener('click',()=>{state.selectedGpu=null;state.offset=0;renderResources(state.selected||state.live);renderSelectedSummary();loadProcesses().catch(e=>banner(e.message));});
 $('#add-host').addEventListener('click',()=>hostDialog());$('#settings-add-host').addEventListener('click',()=>hostDialog());
 $('#copy-command').addEventListener('click',async()=>{try{await navigator.clipboard.writeText($('#detail-command').textContent);$('#copy-result').textContent=t('copied');}catch{const selection=getSelection(),range=document.createRange();range.selectNodeContents($('#detail-command'));selection.removeAllRanges();selection.addRange(range);$('#copy-result').textContent=t('copyManual');}});
 let timelineTimer;

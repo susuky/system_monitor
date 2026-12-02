@@ -17,7 +17,7 @@ if str(ROOT) not in sys.path:
 
 from scripts.capture_demo import demo_snapshot
 from sysmon.history import HistoryStore, MonitoringSession
-from sysmon.settings import DEFAULT_SETTINGS
+from sysmon.settings import DEFAULT_SETTINGS, save_settings
 from sysmon.web import MonitorController, make_server
 
 GIB = 1024**3
@@ -68,6 +68,7 @@ class BrowserFixture:
         for key in self.settings["thresholds"]:
             self.settings["thresholds"][key] = None
         self.settings["thresholds"]["gpu_memory"] = 95
+        self.settings = save_settings(self.settings)
         self.store = HistoryStore(self.settings["history_path"])
         self.session = MonitoringSession(self.settings, store=self.store)
         self.controller = MonitorController(self.settings, session=self.session)
@@ -105,6 +106,14 @@ class BrowserFixture:
         })
         self.store.resolve_event(event["id"], old["timestamp"] + 10, 37.5)
         self.old_peak = old["timestamp"]
+        temperature, _ = self.store.open_event({
+            "host_id": "local", "rule": "gpu_temperature", "resource": "GPU-synthetic-1",
+            "severity": "warning", "started_at": self.peak, "updated_at": self.peak,
+            "title": "GPU temperature", "value": 95, "threshold": 90,
+            "context": {"timestamp": self.peak, "index": 1,
+                        "processes": deepcopy(self.sample(40)["gpus"][1]["processes"])},
+        })
+        self.store.resolve_event(temperature["id"], self.peak + 10, 64)
         self.server = make_server(self.controller, port=0)
         original = self.server.RequestHandlerClass
         fixture = self
@@ -157,7 +166,7 @@ class BrowserFixture:
         first = deepcopy(template)
         first.update(
             index=0, uuid="GPU-synthetic-0", name="Synthetic GPU 0",
-            memory_total=32 * GIB, memory_used=used, utilization=76,
+            memory_total=32 * GIB, memory_used=used, utilization=76, temperature=99 if index == 40 else 64,
             processes=[{
                 **deepcopy(trainer), "type": "C",
                 "memory": int((25.2 if high else 6) * GIB),
@@ -166,7 +175,7 @@ class BrowserFixture:
         second = deepcopy(template)
         second.update(
             index=1, uuid="GPU-synthetic-1", name="Synthetic GPU 1",
-            memory_total=32 * GIB, memory_used=GIB, utilization=4,
+            memory_total=32 * GIB, memory_used=GIB, utilization=4, temperature=95 if index == 40 else 64,
             processes=[{
                 "pid": 4201, "name": "node", "type": "C",
                 "memory": GIB, "cpu": 8, "command": "node synthetic-worker.js",
