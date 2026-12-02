@@ -4,11 +4,13 @@
 
 [English](README.md) | **繁體中文**
 
+![Vital 概覽的時脈、記憶體速率與磁碟讀寫](docs/images/overview-zh-TW.png)
+
 **為開發者、AI 運算與工作站打造的系統及 GPU 監控工具。**
 
 Vital 在終端機與桌面／手機網頁監控 Windows、Linux 主機。即時查看資源用量、回查數小時前的異常尖峰，並追到造成問題的程序。歷史與事件儲存在本機，多主機監控沿用既有 SSH 連線。
 
-**v0.3.1** · Linux／Windows／WSL2／Jetson Orin · 繁體中文／英文
+**v0.3.1** · Linux（x86_64、aarch64）／Windows／WSL2／NVIDIA Jetson 平台 · 繁體中文／英文
 
 [安裝](#安裝與使用) · [歷史與警報](#歷史與警報) · [多主機與手機](#網頁多主機與手機) · [CLI 與 JSON](#取樣與匯出) · [授權](LICENSE)
 
@@ -52,8 +54,6 @@ Vital 在終端機與桌面／手機網頁監控 Windows、Linux 主機。即時
 
 ### 終端機介面
 
-![Vital 概覽的時脈、記憶體速率與磁碟讀寫](docs/images/overview-zh-TW.png)
-
 終端機截圖使用範例資料。
 
 <details>
@@ -94,7 +94,7 @@ Linux 和 WSL2 用 `sudo .venv/bin/vital` 量測 TCP 和 UDP，一般權限可�
 
 - Linux（x86_64／aarch64）、WSL2 或原生 Windows（PowerShell 5.1 或 7）。從原始碼安裝或打包 Windows 版需要 Python 3.10 以上及 `venv`、`pip`；獨立的 Windows 執行檔不需另外安裝 Python。
 - 可顯示 Unicode 的終端機；繁中介面需要中文字型。
-- 獨立 NVIDIA GPU 透過驅動程式的 NVML 讀取。Jetson Orin（JetPack 5）直接讀取系統提供的 GPU 負載、核心時脈與溫度。
+- 獨立 NVIDIA GPU 透過驅動程式的 NVML 讀取。NVIDIA Jetson 平台（JetPack 5）直接讀取系統提供的 GPU 負載、核心時脈與溫度。
 
 ### 在 Linux 或 WSL2 安裝
 
@@ -392,7 +392,7 @@ vital --json --demo-gpus 4 -i 1 -n 3
 
 WSL2 請在 Linux 發行版內安裝與執行；CPU、記憶體與程序數值來自 WSL 環境。NVIDIA GPU 透過 Windows 驅動程式提供的 NVML 讀取。WSL 的 GPU 程序清單可能不完整；逐程序 GPU 使用率顯示 `—`，避免混用 Windows 與 Linux PID。驅動程式未提供的逐程序顯存也顯示 `—`，JSON 為 `null`。參閱 [NVIDIA 的 WSL 支援範圍](https://docs.nvidia.com/cuda/wsl-user-guide/index.html#features-not-yet-supported)。
 
-Jetson Orin 的 CPU 與 GPU 共用系統 RAM，介面會顯示「共用系統 RAM」。目前的 sysfs 取樣不提供逐程序 GPU 資料、獨立顯存用量或單獨 GPU 功率；缺失數值在 JSON 中為 `null`。
+NVIDIA Jetson 平台的 CPU 與 GPU 共用系統 RAM，介面會顯示「共用系統 RAM」。目前的 sysfs 取樣不提供逐程序 GPU 資料、獨立顯存用量或單獨 GPU 功率；缺失數值在 JSON 中為 `null`。
 
 Windows 版會顯示 CPU 拓撲、快取容量及磁碟忙碌率。Windows 有提供 RAPL Energy Meter 時，也會顯示 Intel CPU 封裝功耗。CPU 頁的 DPC 時間對應 JSON 的 `softirq` 欄位。Windows 快照的 `load` 和 `iowait` 為 `null`。
 

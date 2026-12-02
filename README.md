@@ -4,11 +4,13 @@
 
 **English** | [繁體中文](README.zh-TW.md)
 
+![Vital overview showing clock speeds and disk throughput](docs/images/overview-en.png)
+
 **System and GPU monitoring for developers, AI workloads, and workstations.**
 
 Vital tracks Windows and Linux machines in a terminal and a responsive web dashboard. See what is using your resources now, find what caused a spike hours ago, and investigate the process behind it. History and events are stored locally; monitoring uses your existing SSH connections.
 
-**v0.3.1** · Linux / Windows / WSL2 / Jetson Orin · English / Traditional Chinese
+**v0.3.1** · Linux (x86_64, aarch64) / Windows / WSL2 / NVIDIA Jetson platform · English / Traditional Chinese
 
 [Install](#getting-started) · [History & alerts](#history-and-alerts) · [Multiple hosts & mobile](#web-dashboard-multiple-hosts-and-phones) · [CLI & JSON](#sampling-and-export) · [License](LICENSE)
 
@@ -52,8 +54,6 @@ All web screenshots show the actual v0.3.0 interface running with illustrative d
 
 ### Terminal interface
 
-![Vital overview showing clock speeds and disk throughput](docs/images/overview-en.png)
-
 Terminal screenshots use sample data.
 
 <details>
@@ -94,7 +94,7 @@ Run `sudo .venv/bin/vital` on Linux or WSL2 to measure TCP and UDP. A standard l
 
 - Linux (x86_64 or aarch64), WSL2, or native Windows (PowerShell 5.1 or 7). Source installs and Windows builds need Python 3.10 or later, `venv`, and `pip`; the standalone Windows executable runs without Python installed.
 - A terminal with Unicode support. The Traditional Chinese interface also needs a Chinese font.
-- Discrete NVIDIA GPUs are read through the driver's NVML library. Jetson Orin (JetPack 5) uses GPU load, core clock, and temperature readings exposed by the system.
+- Discrete NVIDIA GPUs are read through the driver's NVML library. The NVIDIA Jetson platform (JetPack 5) uses GPU load, core clock, and temperature readings exposed by the system.
 
 ### Install on Linux or WSL2
 
@@ -392,7 +392,7 @@ vital --json --demo-gpus 4 -i 1 -n 3
 
 On WSL2, install and run Vital inside your Linux distribution. CPU, memory, and process values describe the WSL environment. NVIDIA GPU data comes from NVML provided by the Windows driver. The GPU process list may be incomplete, and per-process GPU usage is shown as `—` to avoid mixing Windows and Linux PIDs. Per-process VRAM is also shown as `—` when the driver does not provide it, or `null` in JSON. See [NVIDIA's WSL support limitations](https://docs.nvidia.com/cuda/wsl-user-guide/index.html#features-not-yet-supported).
 
-Jetson Orin's CPU and GPU share system RAM, so Vital displays `Shared system RAM`. The current sysfs source does not provide per-process GPU data, dedicated VRAM usage, or separate GPU power readings. Missing values are `null` in JSON.
+On the NVIDIA Jetson platform, the CPU and GPU share system RAM, so Vital displays `Shared system RAM`. The current sysfs source does not provide per-process GPU data, dedicated VRAM usage, or separate GPU power readings. Missing values are `null` in JSON.
 
 On Windows, Vital reads CPU topology and cache sizes, disk active time, and Intel CPU package power where Windows exposes a RAPL Energy Meter. The CPU tab shows DPC time, stored as `softirq` in JSON. Linux load average and iowait are `null` in Windows snapshots.
 
