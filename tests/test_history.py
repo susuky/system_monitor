@@ -158,6 +158,57 @@ class HistoryTests(unittest.TestCase):
         self.assertIsNone(store.snapshot_at(100000, "lab"))
         self.assertEqual(store.snapshot_at(300001, "lab")["memory"]["percent"], 99)
 
+    def test_event_search_matches_old_records_before_pagination(self):
+        store = self.store()
+        created = []
+        for index in range(130):
+            event, _ = store.open_event({
+                "host_id": "host-a" if index % 2 == 0 else "host-b",
+                "rule": "memory", "resource": f"resource-{index}", "severity": "warning",
+                "started_at": 100000 + index, "updated_at": 100000 + index,
+                "title": "Memory pressure", "value": 95, "threshold": 90,
+                "context": {"processes": [{"pid": 7000 + index,
+                            "name": "Époque_Trainer% 訓練" if index == 3 else f"render-{index}"}]},
+            })
+            created.append(event["id"])
+
+        self.assertNotIn(created[3], [event["id"] for event in store.events()])
+        found = store.events(q="éPOQUE_trainer% 7003")
+        self.assertEqual([event["id"] for event in found], [created[3]])
+        self.assertEqual(store.event_count(q="訓練 7003"), 1)
+        self.assertEqual(store.events(host_id="host-a", q="7003"), [])
+        self.assertEqual(store.event_count(host_id="host-b"), 65)
+        self.assertEqual(store.event_count(q="render"), 129)
+        expected = [identity for identity in reversed(created) if identity != created[3]]
+        self.assertEqual([event["id"] for event in store.events(q="render", limit=7, offset=100)],
+                         expected[100:107])
+        self.assertEqual(store.events(q="Époque%Trainer"), [])
+        self.assertEqual(store.events(q="' OR 1=1 --"), [])
+
+    def test_event_dates_match_interval_overlap_and_active_events(self):
+        store = self.store()
+        definitions = (
+            ("before", 100, 149), ("touches", 100, 150), ("spans", 100, 260),
+            ("inside", 175, 190), ("after", 251, 300), ("ongoing", 100, None),
+        )
+        for resource, started, resolved in definitions:
+            event, _ = store.open_event({
+                "host_id": "lab", "rule": "memory", "resource": resource, "severity": "warning",
+                "started_at": started, "updated_at": started, "title": resource,
+                "value": 95, "threshold": 90, "context": {},
+            })
+            if resolved is not None:
+                store.resolve_event(event["id"], resolved, 40)
+
+        self.assertEqual({event["resource"] for event in store.events(since=150, until=250)},
+                         {"touches", "spans", "inside", "ongoing"})
+        self.assertEqual(store.event_count(since=150, until=250), 4)
+        self.assertEqual({event["resource"] for event in store.events(since=251)},
+                         {"spans", "after", "ongoing"})
+        self.assertEqual([event["resource"] for event in store.events(active_only=True, since=10000)],
+                         ["ongoing"])
+        self.assertEqual(store.events(active_only=True, until=99), [])
+
     def test_concurrent_tui_and_web_coalesce_samples_and_events(self):
         settings = deepcopy(DEFAULT_SETTINGS)
         settings["alert_duration"] = 0

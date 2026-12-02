@@ -69,6 +69,19 @@ class WebTests(unittest.TestCase):
             body = response.read()
             return response.status, response.headers, json.loads(body) if "application/json" in response.headers.get("Content-Type", "") else body
 
+    def event_record(self, resource, stamp, *, host="lab", severity="warning",
+                     resolved=None, read=False, context=None):
+        event, _ = self.store.open_event({
+            "host_id": host, "rule": "memory", "resource": resource, "severity": severity,
+            "started_at": stamp, "updated_at": stamp, "title": resource,
+            "value": 95, "threshold": 90, "context": context or {},
+        })
+        if resolved is not None:
+            self.store.resolve_event(event["id"], resolved, 40)
+        if read:
+            self.store.acknowledge(event["id"])
+        return event["id"]
+
     def test_occupied_http_port_is_rejected_and_existing_service_stays_available(self):
         class ExistingHandler(BaseHTTPRequestHandler):
             def do_GET(self):
@@ -411,6 +424,110 @@ class WebTests(unittest.TestCase):
         self.assertEqual(data["snapshot"]["timestamp"], at)
         self.assertEqual(data["snapshot"]["cpu"]["percent"], 70)
 
+    def test_event_query_finds_old_matches_and_pages_after_filtering(self):
+        now = self.snapshot["timestamp"]
+        base = now - 7200
+        identities = []
+        for index in range(125):
+            identities.append(self.event_record(
+                f"batch-{index}", base + index,
+                host="host-a" if index % 2 == 0 else "host-b",
+                resolved=now - 60 if index == 0 else base + index + 1,
+                context={"processes": [{"pid": 4242 if index == 0 else 5000 + index,
+                                       "name": "older-worker" if index == 0 else "renderer"}]},
+            ))
+
+        _, _, data = self.request("/api/events")
+        self.assertEqual(len(data["events"]), 100)
+        self.assertNotIn(identities[0], [event["id"] for event in data["events"]])
+        code, _, data = self.request(f"/api/events?q=OLDER%204242&since={now - 300}&until={now}")
+        self.assertEqual(code, 200)
+        self.assertEqual([event["id"] for event in data["events"]], [identities[0]])
+        self.assertEqual(data["total"], 1)
+        self.assertEqual(data["active_unread"], 1)
+        _, _, data = self.request("/api/events?q=older&host=host-b")
+        self.assertEqual(data["events"], [])
+        self.assertEqual(data["total"], 0)
+        self.assertEqual(data["active_unread"], 1)
+
+        _, _, data = self.request("/api/events?q=batch&limit=10&offset=100")
+        self.assertEqual([event["id"] for event in data["events"]], list(reversed(identities))[100:110])
+        self.assertEqual(data["total"], 125)
+        self.assertEqual(data["limit"], 10)
+        self.assertEqual(data["offset"], 100)
+        _, _, data = self.request("/api/events?q=batch&active=1")
+        self.assertEqual(data["events"], [])
+        self.assertEqual(data["total"], 0)
+        self.assertEqual(data["active_unread"], 1)
+
+    def test_event_priority_and_unread_badge_are_independent_of_filters_and_pages(self):
+        base = self.snapshot["timestamp"] + 10
+        for event in self.store.events():
+            self.store.resolve_event(event["id"], base - 1, 40)
+        critical_old = self.event_record("triage-critical-old", base, host="host-a", severity="critical")
+        warning = self.event_record("triage-warning", base + 10, host="host-a")
+        critical_new = self.event_record("triage-critical-new", base + 20, host="host-b", severity="critical")
+        same_time = self.event_record("triage-critical-same-time", base + 20, host="host-b", severity="critical")
+        read_active = self.event_record("triage-read", base + 30, host="host-b", severity="critical", read=True)
+        recovered = self.event_record("triage-recovered", base + 40, host="host-b",
+                                      severity="critical", resolved=base + 50)
+
+        _, _, data = self.request("/api/events?q=triage")
+        self.assertEqual([event["id"] for event in data["events"]],
+                         [same_time, critical_new, critical_old, warning, read_active, recovered])
+        self.assertEqual(data["total"], 6)
+        self.assertEqual(data["active_unread"], 4)
+        _, _, data = self.request("/api/events?q=triage&host=host-a&limit=1")
+        self.assertEqual([event["id"] for event in data["events"]], [critical_old])
+        self.assertEqual(data["total"], 2)
+        self.assertEqual(data["active_unread"], 4)
+        _, _, data = self.request("/api/events?q=triage&active=1")
+        self.assertEqual(data["total"], 5)
+        self.assertNotIn(recovered, [event["id"] for event in data["events"]])
+
+        self.request(f"/api/events/{critical_new}/ack", {})
+        _, _, data = self.request("/api/events?q=triage&limit=1&offset=99")
+        self.assertEqual(data["events"], [])
+        self.assertEqual(data["total"], 6)
+        self.assertEqual(data["active_unread"], 3)
+        _, _, data = self.request("/api/events?q=no-match")
+        self.assertEqual(data["total"], 0)
+        self.assertEqual(data["active_unread"], 3)
+
+    def test_demo_event_search_counts_and_unread_badge_keep_host_isolation(self):
+        self.controller._demo_gpus = 2
+        self.controller._local_host_id = "demo:workstation"
+        self.controller.settings["fleet"] = [{"id": "remote-lab"}]
+        at = self.snapshot["timestamp"]
+        demo = self.event_record("demo-incident", at, host="demo:workstation")
+        remote = self.event_record("remote-incident", at + 1, host="remote-lab")
+        self.event_record("outside-incident", at + 2, host="outside")
+
+        _, _, data = self.request("/api/events")
+        self.assertEqual({event["id"] for event in data["events"]}, {demo, remote})
+        self.assertEqual(data["total"], 2)
+        self.assertEqual(data["active_unread"], 2)
+        _, _, data = self.request("/api/events?host=local")
+        self.assertEqual([event["id"] for event in data["events"]], [demo])
+        self.assertEqual(data["total"], 1)
+        self.assertEqual(data["active_unread"], 2)
+        _, _, data = self.request("/api/events?host=outside")
+        self.assertEqual(data["events"], [])
+        self.assertEqual(data["total"], 0)
+        self.assertEqual(data["active_unread"], 2)
+        _, _, data = self.request("/api/events?q=no-match")
+        self.assertEqual(data["total"], 0)
+        self.assertEqual(data["active_unread"], 2)
+
+    def test_event_query_rejects_invalid_dates_flags_and_page_numbers(self):
+        for query in ("since=nan", "until=inf", "since=-1", "until=-1", "since=200&until=100",
+                      "since=", "active=true", "active=2", "active=", "limit=0", "limit=1001",
+                      "limit=1.5", "offset=-1", "offset=1.5", "offset=abc"):
+            with self.subTest(query=query):
+                code, _, data = self.request("/api/events?" + query)
+                self.assertEqual(code, 400)
+                self.assertTrue(data["error"])
+
     def test_event_acknowledgement_is_persistent(self):
         _, _, data = self.request("/api/events")
         event = next(row for row in data["events"] if row["rule"] == "memory")
@@ -503,8 +620,8 @@ class WebTests(unittest.TestCase):
             self.assertEqual(rows[0]["cpu"], 99)
             self.assertEqual(demo.snapshot("local", simulated["timestamp"])["cpu"]["percent"], 99)
             self.assertTrue(self.store.events(host_id=identity))
-            self.assertTrue(all(event["host_id"] == identity for event in demo.events("local")))
-            self.assertTrue(all(event["host_id"] == identity for event in demo.events()))
+            self.assertTrue(all(event["host_id"] == identity for event in demo.events("local")["events"]))
+            self.assertTrue(all(event["host_id"] == identity for event in demo.events()["events"]))
             self.assertTrue(all(event["host_id"] == "local" for event in self.store.events(host_id="local")))
         finally:
             demo.close()

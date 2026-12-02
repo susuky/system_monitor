@@ -192,11 +192,19 @@ class MonitorController:
         until = time.time() if until is None else until
         return self.session.store.series(host_id=self._resolve_host(host_id), since=until - seconds, until=until, limit=points)
 
-    def events(self, host_id: str | None = None) -> list[dict]:
-        if self._demo_gpus and host_id is None:
-            identities = {self._local_host_id, *(host["id"] for host in self.settings.get("fleet", []))}
-            return [event for event in self.session.store.events(limit=1000) if event["host_id"] in identities][:100]
-        return self.session.store.events(host_id=self._resolve_host(host_id) if host_id is not None else None, limit=100)
+    def events(
+        self, host_id: str | None = None, *, q: str = "", since: float | None = None,
+        until: float | None = None, active_only: bool = False, limit: int = 100, offset: int = 0,
+    ) -> dict:
+        identities = (sorted({self._local_host_id, *(host["id"] for host in self.settings.get("fleet", []))})
+                      if self._demo_gpus else None)
+        filters = {"host_id": self._resolve_host(host_id) if host_id is not None else None,
+                   "q": q, "since": since, "until": until, "active_only": active_only,
+                   "host_ids": identities}
+        return {"events": self.session.store.events(**filters, limit=limit, offset=offset, priority=True),
+                "total": self.session.store.event_count(**filters), "limit": limit, "offset": offset,
+                "active_unread": self.session.store.event_count(
+                    active_only=True, unread_only=True, host_ids=identities)}
 
     def acknowledge(self, event_id: int) -> bool:
         return self.session.store.acknowledge(event_id)
@@ -276,6 +284,17 @@ def make_server(controller: MonitorController, host: str = "127.0.0.1", port: in
                 raise ValueError(f"{key} must be between {lower:g} and {upper:g}")
             return value
 
+        @staticmethod
+        def _integer(query: dict, key: str, default: int, lower: int, upper: int) -> int:
+            message = f"{key} must be an integer between {lower} and {upper}"
+            try:
+                value = int(query.get(key, default))
+            except ValueError:
+                raise ValueError(message) from None
+            if not lower <= value <= upper:
+                raise ValueError(message)
+            return value
+
         def _host_allowed(self) -> bool:
             hostname = urlsplit("http://" + self.headers.get("Host", "")).hostname
             if host in ("127.0.0.1", "localhost", "::1") and hostname not in ("127.0.0.1", "localhost", "::1"):
@@ -325,7 +344,18 @@ def make_server(controller: MonitorController, host: str = "127.0.0.1", port: in
                     snapshot = controller.snapshot(identity, at)
                     self.json({"snapshot": snapshot}, 200 if snapshot else 404)
                 elif path == "/api/events":
-                    self.json({"events": controller.events(query.get("host"))})
+                    since = self._number(query, "since", 0, 0, 1e12) if "since" in query else None
+                    until = self._number(query, "until", 0, 0, 1e12) if "until" in query else None
+                    if since is not None and until is not None and since > until:
+                        raise ValueError("since must not be later than until")
+                    if query.get("active", "0") not in ("0", "1"):
+                        raise ValueError("active must be 0 or 1")
+                    self.json(controller.events(
+                        query.get("host"), q=query.get("q", ""), since=since, until=until,
+                        active_only=query.get("active") == "1",
+                        limit=self._integer(query, "limit", 100, 1, 1000),
+                        offset=self._integer(query, "offset", 0, 0, 2**63 - 1),
+                    ))
                 elif path == "/api/settings":
                     self.json(controller.settings)
                 elif path in ("/", "/index.html", "/app.js", "/styles.css", "/icon.svg"):

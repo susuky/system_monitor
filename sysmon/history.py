@@ -107,6 +107,7 @@ class HistoryStore:
         self._db.row_factory = sqlite3.Row
         self._db.execute("PRAGMA journal_mode=WAL")
         self._db.create_aggregate("vital_max_at", 2, _MaxAt)
+        self._db.create_function("vital_casefold", 1, str.casefold, deterministic=True)
         self._db.executescript("""
             CREATE TABLE IF NOT EXISTS samples (
                 host_id TEXT NOT NULL, timestamp REAL NOT NULL, hostname TEXT NOT NULL,
@@ -243,22 +244,68 @@ class HistoryStore:
         event["context"] = json.loads(event["context"])
         return event
 
-    def events(
-        self, host_id: str | None = None, limit: int = 100, active_only: bool = False,
-    ) -> list[dict[str, Any]]:
+    @staticmethod
+    def _event_where(
+        host_id: str | None = None, *, q: str = "", since: float | None = None,
+        until: float | None = None, active_only: bool = False, unread_only: bool = False,
+        host_ids: list[str] | None = None,
+    ) -> tuple[str, list[Any]]:
         clauses, parameters = [], []
         if host_id is not None:
             clauses.append("host_id = ?")
             parameters.append(host_id)
+        if host_ids is not None:
+            clauses.append("host_id IN (" + ",".join("?" for _ in host_ids) + ")" if host_ids else "0")
+            parameters.extend(host_ids)
         if active_only:
             clauses.append("status = 'active'")
-        where = " WHERE " + " AND ".join(clauses) if clauses else ""
-        parameters.append(max(1, min(int(limit), 10000)))
+        if unread_only:
+            clauses.append("acknowledged = 0")
+        if since is not None:
+            clauses.append("(status = 'active' OR COALESCE(resolved_at, updated_at) >= ?)")
+            parameters.append(since)
+        if until is not None:
+            clauses.append("started_at <= ?")
+            parameters.append(until)
+        searchable = "vital_casefold(title || ' ' || rule || ' ' || resource || ' ' || host_id || ' ' || context)"
+        for word in q.casefold().split():
+            clauses.append(f"instr({searchable}, ?) > 0")
+            parameters.append(word)
+        return (" WHERE " + " AND ".join(clauses) if clauses else ""), parameters
+
+    def events(
+        self, host_id: str | None = None, limit: int = 100, active_only: bool = False, *,
+        q: str = "", since: float | None = None, until: float | None = None,
+        offset: int = 0, host_ids: list[str] | None = None, priority: bool = False,
+    ) -> list[dict[str, Any]]:
+        where, parameters = self._event_where(
+            host_id, q=q, since=since, until=until, active_only=active_only, host_ids=host_ids,
+        )
+        order = "started_at DESC, id DESC"
+        if priority:
+            order = (
+                "CASE WHEN status = 'active' AND acknowledged = 0 AND severity = 'critical' THEN 0 "
+                "WHEN status = 'active' AND acknowledged = 0 THEN 1 "
+                "WHEN status = 'active' THEN 2 ELSE 3 END, " + order
+            )
+        parameters.extend((max(1, min(int(limit), 10000)), max(0, int(offset))))
         with self._lock:
             rows = self._db.execute(
-                f"SELECT * FROM events{where} ORDER BY started_at DESC, id DESC LIMIT ?", parameters,
+                f"SELECT * FROM events{where} ORDER BY {order} LIMIT ? OFFSET ?", parameters,
             ).fetchall()
         return [self._event(row) for row in rows]
+
+    def event_count(
+        self, host_id: str | None = None, *, q: str = "", since: float | None = None,
+        until: float | None = None, active_only: bool = False, unread_only: bool = False,
+        host_ids: list[str] | None = None,
+    ) -> int:
+        where, parameters = self._event_where(
+            host_id, q=q, since=since, until=until, active_only=active_only,
+            unread_only=unread_only, host_ids=host_ids,
+        )
+        with self._lock:
+            return self._db.execute(f"SELECT COUNT(*) FROM events{where}", parameters).fetchone()[0]
 
     def acknowledge(self, event_id: int) -> bool:
         with self._lock, self._db:
