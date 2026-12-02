@@ -30,3 +30,5 @@
 .gpu-row.selected{background:rgba(88,230,174,.035);box-shadow:inset 3px 0 var(--green)}#device-filter{color:var(--green);white-space:nowrap;min-height:36px}
 
 .event-tools{display:flex;align-items:center;gap:12px;flex-wrap:wrap}.event-tools select{max-width:200px;min-height:36px}@media(max-width:480px){.page-heading{flex-wrap:wrap;gap:12px}.event-tools{width:100%;justify-content:space-between}.event-tools select{max-width:55%}}
+
+.host-setup{color:var(--muted);font-size:13px;line-height:1.6}.host-setup a{color:var(--green)}#host-advanced summary{cursor:pointer;padding:12px 0;color:var(--muted)}.configured-actions{flex-wrap:wrap}

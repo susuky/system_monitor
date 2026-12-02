@@ -228,6 +228,15 @@ class Protocol {
     assert.match(peak.vram, /50\.8/);
     assert.match(peak.vram, /32\.5\s*GiB\s*\/\s*64\.0\s*GiB/);
     checkWidth(peak);
+    const incidentURL = await evaluate('location.href');
+    const savedLocation = new URL(incidentURL);
+    assert.equal(Number(savedLocation.searchParams.get('at')),peak.timeline);
+    assert.equal(savedLocation.searchParams.get('gpu_index'),'0');
+    await command('Page.reload',{ignoreCache:true});
+    const reloaded = await waitState(s => /historical/.test(s.statusClass) && !s.busy && s.timeline===peak.timeline && s.rows.some(r=>r.pid===4102), 'incident survives reload');
+    assert.equal(reloaded.context,peak.context);
+    assert.equal(reloaded.metric,peak.metric);
+    assert.equal(reloaded.hostId,peak.hostId);
     const processCells = [];
     if (mobile) processCells.push(await visibleProcessCell(5, '25.2 GiB', 'gpu_memory'));
     const axisLabel = await evaluate("(() => { const e=[...document.querySelectorAll('#history-chart text')].find(e=>e.textContent==='100%'); const r=e?.getBoundingClientRect(); return r?{width:r.width,height:r.height}:null; })()");
@@ -372,6 +381,30 @@ class Protocol {
 
     await selectHost(localHost);
     await waitState(s => s.hostId===localHost && /online/.test(s.statusClass) && !s.busy, 'return to original host');
+    await tap('[data-view=settings]');
+    await waitState(s => s.view==='view-settings', 'settings navigation');
+    await tap('#settings-form button[type=submit]');
+    await eventually(()=>evaluate("document.querySelector('#settings-result').textContent==='Saved'"),'settings save feedback');
+    await tap('#settings-form input[name=interval]');
+    await key('a','KeyA',65,2);
+    await command('Input.insertText',{text:'2'});
+    await eventually(()=>evaluate("document.querySelector('#settings-result').textContent==='Unsaved changes'"),'unsaved settings feedback');
+    await tap('#settings-form button[type=submit]');
+    await eventually(()=>evaluate("document.querySelector('#settings-result').textContent==='Saved'"),'changed settings saved');
+    const updatedSettings = await evaluate("fetch('/api/settings').then(r=>r.json())");
+    assert.equal(updatedSettings.interval,2);
+    assert.equal(updatedSettings.alert_duration,0);
+    assert.equal(updatedSettings.thresholds.cpu,null,'Changing interval preserves disabled alert rules');
+    await tap('#settings-add-host');
+    const setup = await evaluate("({guide:document.querySelector('.host-setup').textContent,advanced:document.querySelector('#host-advanced').open,command:document.querySelector('#host-form [name=command]').value})");
+    assert.match(setup.guide,/SSH/);
+    assert.match(setup.guide,/Remote installation/);
+    assert.equal(setup.advanced,false);
+    assert.equal(setup.command,'vital --agent --interval 2');
+    await tap('#host-dialog .close-dialog');
+    await tap('[data-view=monitor]');
+    await waitState(s => s.view==='view-monitor' && /online/.test(s.statusClass), 'return after settings');
+
     assert.deepEqual(errors, [], 'The workflow must not raise browser exceptions');
     assert.deepEqual(failedRequests, [], 'The workflow must not produce HTTP errors');
     const result = {

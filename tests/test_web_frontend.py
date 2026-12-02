@@ -11,7 +11,7 @@ class BrowserStateTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         setup = '''
 const assert=require('node:assert/strict');
-const {SnapshotSelection,eventInspection,selectionTarget,historyIndex,processResource,gpuSummary,readSettingsValues,settingsPatch,historySegments,resetEventFilters,metricProcessSort}=require('./sysmon/web_assets/app.js');
+const {SnapshotSelection,eventInspection,selectionTarget,historyIndex,processResource,gpuSummary,readSettingsValues,settingsPatch,historySegments,resetEventFilters,metricProcessSort,readLocation}=require('./sysmon/web_assets/app.js');
 function deferred(){let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b});return{promise,resolve,reject};}
 (async()=>{
 '''
@@ -56,6 +56,17 @@ assert.equal(historyIndex([],175,'cpu'),-1);
 const search={value:'database'},gpuOnly={checked:true};
 resetEventFilters(search,gpuOnly);
 assert.equal(search.value,'');assert.equal(gpuOnly.checked,false);
+''')
+
+    def test_incident_link_restores_host_metric_time_range_and_device(self):
+        self.run_script('''
+assert.deepEqual(readLocation('?host=lab-node&metric=temperature&seconds=900&at=1700000100&until=1700000550&gpu_index=1'),
+ {host:'lab-node',view:'monitor',metric:'temperature',seconds:900,at:1700000100,until:1700000550,gpuIndex:1});
+assert.equal(readLocation('?view=events').view,'events');
+assert.equal(readLocation('?host=demo%3Aworkstation').host,'demo:workstation');
+const invalid=readLocation('?metric=bad&at=NaN&seconds=-1&gpu_index=-2&view=missing');
+assert.equal(invalid.metric,'cpu');assert.equal(invalid.at,null);assert.equal(invalid.seconds,3600);
+assert.equal(invalid.gpuIndex,null);assert.equal(invalid.view,'monitor');
 ''')
 
     def test_gpu_event_preserves_device_and_selects_gpu_processes(self):
