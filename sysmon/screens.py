@@ -274,7 +274,7 @@ class SwapScreen(MonitorScreen):
     def __init__(self, language="zh-TW", *, windows=None):
         super().__init__(language)
         self.windows = os.name == "nt" if windows is None else windows
-        self.clearing_swap = False
+        self._seen_clear_state = None
         self._tables = {}
         self._process_rows = {}
         self._last_device_read = 0.0
@@ -314,6 +314,17 @@ class SwapScreen(MonitorScreen):
         self.refresh_live()
         self.set_interval(1, self.refresh_live)
 
+    @property
+    def clearing_swap(self):
+        return self.app.swap_clear_running
+
+    def refresh_clear_state(self):
+        state = (self.clearing_swap, self.app.swap_clear_status)
+        if state != self._seen_clear_state:
+            self._seen_clear_state = state
+            self.refresh_bindings()
+            self.set_status(state[1])
+
     def current_memory(self):
         snapshot = self.app.latest or self.app.snapshot or {}
         return snapshot.get("memory", {})
@@ -321,6 +332,7 @@ class SwapScreen(MonitorScreen):
     def refresh_live(self):
         if self.app.screen is not self:
             return
+        self.refresh_clear_state()
         snapshot = self.app.latest or self.app.snapshot or {}
         memory = snapshot.get("memory", {})
         swap = memory.get("swap", {})
@@ -343,14 +355,14 @@ class SwapScreen(MonitorScreen):
         self.sync_rows("swap-processes", [
             (str(row["pid"]), (str(row["pid"]), size(row[field]), size(row.get("memory")), plain(row.get("name") or "—")))
             for row in processes])
-        if not self.clearing_swap:
-            if self.windows:
-                if time.monotonic() - self._last_device_read >= 10:
-                    self.refresh_devices()
-            else:
-                try:
-                    self.show_devices(swap_ops.linux_swap_devices())
-                except (OSError, ValueError) as error:
+        if self.windows:
+            if time.monotonic() - self._last_device_read >= 10:
+                self.refresh_devices()
+        else:
+            try:
+                self.show_devices(swap_ops.linux_swap_devices())
+            except (OSError, ValueError) as error:
+                if not self.clearing_swap:
                     self.set_status(str(error))
 
     def sync_rows(self, identifier, rows):
@@ -412,29 +424,27 @@ class SwapScreen(MonitorScreen):
         self.query_one("#swap-status", Static).update(Text(message))
 
     def action_refresh(self):
-        if not self.clearing_swap:
-            self.refresh_live()
-            if self.windows:
-                self.refresh_devices()
+        self.refresh_live()
+        if self.windows:
+            self.refresh_devices()
 
     def check_action(self, action, parameters):
-        if self.clearing_swap and action in ("dismiss", "clear_swap", "refresh"):
+        if action == "clear_swap" and self.clearing_swap:
             return None
         return True
 
     def _forward_event(self, event):
         if isinstance(event, (events.MouseDown, events.MouseUp, events.Click)) and event.button == 3:
-            if isinstance(event, events.Click) and not self.clearing_swap:
+            if isinstance(event, events.Click):
                 self.dismiss()
             return
         super()._forward_event(event)
 
     @on(DataTable.RowSelected, "#swap-processes")
     def process_selected(self, event):
-        if not self.clearing_swap:
-            row = self._process_rows.get(event.row_key.value)
-            if row:
-                self.app.show_command(row)
+        row = self._process_rows.get(event.row_key.value)
+        if row:
+            self.app.show_command(row)
 
     def action_clear_swap(self):
         if self.windows or self.clearing_swap:
@@ -474,29 +484,7 @@ class SwapScreen(MonitorScreen):
     def clear_confirmed(self, confirmed):
         if not confirmed or self.clearing_swap or not self.authorize_clear():
             return
-        self.clearing_swap = True
-        self.refresh_bindings()
-        self.set_status(self.t("正在清除 Swap…", "Clearing swap…"))
-        self.clear_worker()
-
-    @work(thread=True, exclusive=True, group="swap-clear", exit_on_error=False)
-    def clear_worker(self):
-        error = None
-        remaining = None
-        try:
-            swap_ops.clear_swap(lambda message: self.app.call_from_thread(self.set_status, message))
-            import psutil
-            remaining = psutil.swap_memory().used
-        except (OSError, ValueError, subprocess.SubprocessError) as exc:
-            error = getattr(exc, "stderr", None) or str(exc)
-        if self.is_mounted:
-            self.app.call_from_thread(self.clear_finished, remaining, error)
-
-    def clear_finished(self, remaining, error):
-        self.clearing_swap = False
-        self.refresh_bindings()
-        self.refresh_live()
-        self.set_status(error or (self.t("清除完成 · Swap 已用 ", "Clear complete · Swap used ") + size(remaining)))
+        self.app.start_swap_clear()
 
 
 class ToolsScreen(MonitorScreen):

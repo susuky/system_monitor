@@ -217,7 +217,7 @@ vital --lang zh-TW
 
 ## Swap／分頁檔
 
-點擊記憶體卡片的 Swap 列或按 `v`，查看各裝置容量、即時換頁速度和程序 Swap 排行。Linux 讀取 VmSwap；Windows 的程序排行採私用 Commit，換頁速度包含檔案映射的換頁。Linux 可按 **C 清除 Swap**，確認可用 RAM 並依提示驗證權限，將資料移回 RAM 後重新啟用原有 Swap 裝置。
+點擊記憶體卡片的 Swap 列或按 `v`，查看各裝置容量、即時換頁速度和程序 Swap 排行。Linux 讀取 VmSwap；Windows 的程序排行採私用 Commit，換頁速度包含檔案映射的換頁。Linux 可按 **C 清除 Swap**，確認可用 RAM 並依提示驗證權限，在背景將資料移回 RAM 後重新啟用原有 Swap 裝置。清除期間可用 Esc 或滑鼠右鍵返回首頁並繼續操作，Memory 區域顯示剩餘用量，完成後會通知。
 
 ## 程序診斷
 

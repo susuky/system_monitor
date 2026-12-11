@@ -13,6 +13,7 @@ from pathlib import Path
 import platform
 import shlex
 import sqlite3
+import subprocess
 import threading
 import time
 
@@ -35,6 +36,7 @@ from .formatting import memory_speed, number, size
 from .widgets import CommandDataTable, PlainDataTable
 from .settings import DEFAULT_SETTINGS, SettingsError, SettingsWatcher, load_settings, save_language, translate_status
 from .processes import process_tree
+from . import swap as swap_ops
 
 
 CYAN = "#52ded6"
@@ -400,6 +402,8 @@ class SystemMonitorApp(App):
         self.overview_cursor_key = None
         self.overview_selected = False
         self.filesystem_mounts = ()
+        self.swap_clear_running = False
+        self.swap_clear_status = ""
 
     def update_text(self, identifier, content, *, layout=False):
         widget = self.query_one(f"#{identifier}", Static)
@@ -420,8 +424,7 @@ class SystemMonitorApp(App):
 
     def check_action(self, action, parameters):
         # Let the modal's copy binding handle Ctrl+C before the app's quit action.
-        return not (action == "quit" and (isinstance(self.screen, CommandScreen)
-                                       or getattr(self.screen, "clearing_swap", False)))
+        return not (action == "quit" and isinstance(self.screen, CommandScreen))
 
     def status(self, text):
         return translate_status(text or "", self.language)
@@ -719,6 +722,9 @@ class SystemMonitorApp(App):
         self.stop_sampling.set()
 
     def action_quit(self):
+        if self.swap_clear_running:
+            self.notify(self.t("Swap 正在清除，完成後即可關閉 Vital。", "Swap is clearing; you can quit when it finishes."))
+            return
         self.stop_sampling.set()
         self.exit()
 
@@ -931,8 +937,11 @@ class SystemMonitorApp(App):
 
         first = Text("  ").join((stat("CPU", data["cpu"]["percent"], CYAN), stat("RAM", ram, MINT, capacity=True),
                                  stat("GPU" if len(data["gpus"]) <= 1 else "GPU↑", gpu, AMBER)))
+        swap_stat = (Text.assemble(("Swap ", MUTED), ("↓", AMBER),
+                                   size((self.latest or data)["memory"]["swap"]["used"]))
+                     if self.swap_clear_running else stat("Swap", swap, MINT, capacity=True))
         second = Text("  ").join((stat("VRAM" if len(data["gpus"]) <= 1 else "VRAM↑", vram, AMBER, capacity=True),
-                                  stat("Swap", swap, MINT, capacity=True)))
+                                  swap_stat))
         self.update_text("quick-stats", Text("\n" if self.size.width < 60 else "  ").join((first, second)))
 
     def draw_summary(self):
@@ -952,11 +961,15 @@ class SystemMonitorApp(App):
         used, shared, cached, _ = memory_segments(memory)
         used += shared or 0
         used_percent = used / memory["total"] * 100
+        swap_line = (Text.assemble(f"Swap {size((self.latest or data)['memory']['swap']['used'])} ",
+                                   (self.t("清除中…", "Clearing…"), AMBER))
+                     if self.swap_clear_running else
+                     Text(f"Swap {size(swap['used'])} / {size(swap['total'])}  {number(swap['percent'], '%')}"))
         self.update_text("summary-memory", Text.assemble(
             (f"{self.t('已用', 'Used')} {size(used)} / {size(memory['total'])}\n", f"bold {MINT}"),
             memory_meter(memory, memory_width), f" {used_percent:5.1f}%\n",
             (f"Cache {size(cached)}", AMBER), (f"  Shared {size(shared)}\n", CYAN),
-            f"Swap {size(swap['used'])} / {size(swap['total'])}  {number(swap['percent'], '%')}"))
+            swap_line))
         gpu = data["gpus"]
         self.query_one("#summary-gpu").border_title = f"GPU · {len(gpu)}" if len(gpu) > 1 else f"GPU {gpu[0]['index']}" if gpu else "GPU"
         gpu_width = max(8, self.query_one("#summary-gpu").content_size.width)
@@ -1555,6 +1568,45 @@ class SystemMonitorApp(App):
         if self.screen is self.default_screen and (self.latest is not None or self.snapshot is not None):
             from .screens import SwapScreen
             self.push_screen(SwapScreen(self.language))
+
+    def start_swap_clear(self):
+        if self.swap_clear_running:
+            return
+        self.swap_clear_running = True
+        self.swap_clear_status = self.t("正在清除 Swap…", "Clearing swap…")
+        self.refresh_swap_clear_ui()
+        self.clear_swap_worker()
+
+    def refresh_swap_clear_ui(self):
+        from .screens import SwapScreen
+        if isinstance(self.screen, SwapScreen) and self.screen.is_mounted:
+            self.screen.refresh_clear_state()
+        elif self.screen is self.default_screen:
+            self.draw()
+
+    def swap_clear_progress(self, message):
+        if message.startswith("swapon "):
+            self.swap_clear_status = self.t("正在重新啟用 Swap…", "Re-enabling swap…")
+        else:
+            self.swap_clear_status = self.t("正在清除 Swap…", "Clearing swap…")
+        self.refresh_swap_clear_ui()
+
+    @work(thread=True, exclusive=True, group="swap-clear", exit_on_error=False)
+    def clear_swap_worker(self):
+        error = None
+        remaining = None
+        try:
+            swap_ops.clear_swap(lambda message: self.call_from_thread(self.swap_clear_progress, message))
+            remaining = psutil.swap_memory().used
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            error = getattr(exc, "stderr", None) or str(exc)
+        self.call_from_thread(self.swap_clear_finished, remaining, error)
+
+    def swap_clear_finished(self, remaining, error):
+        self.swap_clear_running = False
+        self.swap_clear_status = error or (self.t("清除完成 · Swap 已用 ", "Clear complete · Swap used ") + size(remaining))
+        self.refresh_swap_clear_ui()
+        self.notify(self.swap_clear_status, severity="error" if error else "information")
 
     @on(events.Click, "#filesystems")
     def filesystem_clicked(self, event):

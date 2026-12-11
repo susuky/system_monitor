@@ -2,6 +2,7 @@
 from pathlib import Path
 import subprocess
 import tempfile
+from threading import Event
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch, PropertyMock
@@ -160,6 +161,78 @@ class SwapScreenTests(unittest.IsolatedAsyncioTestCase):
                 clear.assert_called_once()
                 self.assertFalse(screen.clearing_swap)
                 self.assertIn("Clear complete",screen.query_one("#swap-status",Static).content.plain)
+
+    async def test_clear_survives_screen_dismissal_and_navigation(self):
+        app = DemoApp(language="en")
+        started, release = Event(), Event()
+
+        def slow_clear(progress):
+            progress("swapoff /swap")
+            started.set()
+            release.wait(20)
+            progress("swapon /swap")
+
+        with patch("sysmon.screens.swap_ops.linux_swap_devices", return_value=[]), \
+             patch("sysmon.screens.swap_ops.swap_devices", return_value=[]), \
+             patch.object(SwapScreen, "authorize_clear", return_value=True), \
+             patch("sysmon.screens.swap_ops.clear_swap", side_effect=slow_clear) as clear, \
+             patch("sysmon.swap.psutil.swap_memory", return_value=SimpleNamespace(used=0)):
+            async with app.run_test(size=(180,44)) as pilot:
+                try:
+                    data = self.snapshot()
+                    app.accept_snapshot(data)
+                    screen = SwapScreen("en", windows=False)
+                    await app.push_screen(screen)
+                    await pilot.pause()
+                    await pilot.press("c")
+                    await pilot.pause()
+                    await pilot.click("#swap-confirm")
+                    for _ in range(50):
+                        await pilot.pause(.02)
+                        if started.is_set():
+                            break
+                    self.assertTrue(started.is_set())
+                    self.assertTrue(app.swap_clear_running)
+                    table = screen.query_one("#swap-processes", DataTable)
+                    await pilot.click(table, offset=(3,table.header_height))
+                    self.assertIsInstance(app.screen, CommandScreen)
+                    await right_click(pilot, app.screen.query_one("#command-dialog"), (0,1))
+                    self.assertIs(app.screen, screen)
+                    await right_click(pilot, table, (3,1))
+                    self.assertIs(app.screen, app.default_screen)
+                    self.assertTrue(app.swap_clear_running)
+                    self.assertIn("Clearing", app.query_one("#summary-memory", Static).content.plain)
+                    await pilot.press("3")
+                    self.assertIsInstance(app.focused, DataTable)
+                    await pilot.press("enter")
+                    self.assertIsInstance(app.screen, CommandScreen)
+                    await pilot.press("escape")
+                    await app.push_screen(SwapScreen("en", windows=False))
+                    await pilot.pause()
+                    reopened = app.screen
+                    self.assertTrue(reopened.clearing_swap)
+                    self.assertIn("Clearing swap", reopened.query_one("#swap-status", Static).content.plain)
+                    await pilot.press("r", "c")
+                    self.assertIs(app.screen, reopened)
+                    clear.assert_called_once()
+                    await pilot.press("escape")
+                    self.assertIs(app.screen, app.default_screen)
+                    self.assertTrue(app.swap_clear_running)
+                    await pilot.press("2")
+                    self.assertEqual(app.focused.id, "cpu-detail-table")
+                    release.set()
+                    for _ in range(100):
+                        await pilot.pause(.02)
+                        if not app.swap_clear_running:
+                            break
+                    self.assertFalse(app.swap_clear_running)
+                    self.assertIn("Clear complete", app.swap_clear_status)
+                    await app.push_screen(SwapScreen("en", windows=False))
+                    await pilot.pause()
+                    self.assertIn("Clear complete", app.screen.query_one("#swap-status", Static).content.plain)
+                    clear.assert_called_once()
+                finally:
+                    release.set()
 
     async def test_windows_commit_label_and_no_clear(self):
         app = DemoApp(language="en")

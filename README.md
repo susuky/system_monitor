@@ -217,7 +217,7 @@ The full-command window wraps long commands. Drag to select text and use arrow k
 
 ## Swap / page files
 
-Click Swap in the Memory card or press `v` to inspect device capacity, paging rates and processes ranked by swap use. Linux reads VmSwap; on Windows the process ranking is private commit and the paging rates include file-backed pages. On Linux, select **C Clear Swap**, confirm the available RAM and authenticate if prompted. Vital moves pages back into RAM and re-enables the original active swap devices.
+Click Swap in the Memory card or press `v` to inspect device capacity, paging rates and processes ranked by swap use. Linux reads VmSwap; on Windows the process ranking is private commit and the paging rates include file-backed pages. On Linux, select **C Clear Swap**, confirm the available RAM and authenticate if prompted. Vital moves pages back into RAM and re-enables the original active swap devices in the background. Esc or right-click returns to the dashboard during clearing; the Memory card shows progress and completion is announced in-app.
 
 ## Process Investigation
 
