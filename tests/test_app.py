@@ -714,6 +714,53 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                             await pilot.pause()
                             self.assertEqual(table.scroll_x, 0)
 
+    async def test_gpu_command_location_is_selectable_and_copy_preserves_command(self):
+        import psutil
+        with tempfile.TemporaryDirectory(prefix="vital-ui-location-") as directory:
+            relative = os.path.join("research", "train data.py")
+            script = os.path.join(directory, relative)
+            os.makedirs(os.path.dirname(script))
+            with open(script, "w", encoding="utf-8") as output:
+                output.write("import time; time.sleep(30)")
+            with subprocess.Popen([sys.executable, "-B", relative], cwd=directory) as child:
+                try:
+                    created = psutil.Process(child.pid).create_time()
+                    command = f'python -B "{relative}"'
+                    snapshot = demo_snapshot()
+                    snapshot["processes"][0].update(pid=child.pid, create_time=created, command=command)
+                    snapshot["gpus"][0]["processes"][0].update(pid=child.pid, command=command)
+                    for language, cwd_label, script_label in (
+                        ("en", "Working directory", "Absolute script path"),
+                        ("zh-TW", "工作目錄", "腳本絕對路徑"),
+                    ):
+                        with self.subTest(language=language):
+                            app = DemoApp(language=language)
+                            async with app.run_test(size=(160, 34)) as pilot:
+                                app.accept_snapshot(snapshot)
+                                await pilot.press("4", "enter")
+                                screen = app.screen
+                                self.assertIsInstance(screen, CommandScreen)
+                                self.assertIn(f"PID {child.pid}", screen.command_title)
+                                self.assertEqual(screen.query_one("#command-text").content.plain, command)
+                                location = screen.query_one("#command-location")
+                                lines = location.content.plain.splitlines()
+                                self.assertEqual(lines[0], cwd_label)
+                                self.assertEqual(os.path.normcase(lines[1]), os.path.normcase(directory))
+                                self.assertEqual(lines[2], script_label)
+                                self.assertEqual(os.path.normcase(lines[3]), os.path.normcase(script))
+                                await pilot.press("ctrl+c")
+                                self.assertEqual(app.clipboard, command)
+                                await pilot.mouse_down(location, offset=(0, 3))
+                                await pilot.mouse_up(location, offset=(cell_len(lines[3]), 3))
+                                await pilot.press("ctrl+c")
+                                self.assertEqual(app.clipboard, lines[3])
+                                await right_click(pilot, location, (2, 3))
+                                self.assertIs(app.screen, screen)
+                                await pilot.press("escape")
+                                self.assertEqual(app.focused.id, "gpu-processes")
+                finally:
+                    child.terminate()
+
     async def test_command_mouse_selection_copies_original_text_and_escape_returns(self):
         commands = {
             "Linux": "/usr/bin/python3 /home/demo/實驗/train.py " + "--dataset '台灣資料集 [literal]' " * 5 + "COPY_END",

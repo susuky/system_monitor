@@ -948,6 +948,8 @@ class ProcessScreen(MonitorScreen):
             self.t("執行檔", "Executable") + ": " + str(details.get("exe") or "—"),
             self.t("工作目錄", "Working directory") + ": " + str(details.get("cwd") or "—"),
         ]
+        if details.get("script_path"):
+            lines.append(self.t("腳本絕對路徑", "Absolute script path") + ": " + plain(details["script_path"]))
         io = details.get("io") or {}
         if io:
             lines.append(f"I/O  {self.t('讀取', 'Read')} {size(io.get('read_bytes'))}  "

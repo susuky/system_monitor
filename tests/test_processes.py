@@ -14,7 +14,9 @@ from unittest.mock import Mock, patch
 
 import psutil
 
-from sysmon.processes import ProcessError, control_process, inspect_process, process_tree
+from sysmon.processes import (
+    ProcessError, absolute_script_path, control_process, inspect_process, process_location, process_tree,
+)
 
 
 class ProcessTreeTests(unittest.TestCase):
@@ -64,6 +66,55 @@ class ProcessTreeTests(unittest.TestCase):
         tree = process_tree(rows)
         self.assertEqual(tree[0]["descendants"], 1499)
         self.assertEqual(tree[-1]["depth"], 1499)
+
+
+class ProcessLocationTests(unittest.TestCase):
+    def test_python_script_options_and_module_or_inline_code(self):
+        cwd = os.path.abspath("project")
+        relative = os.path.join("research", "train data.py")
+        expected = os.path.join(cwd, relative)
+        for flags in ([], ["-B"], ["-W", "ignore"], ["-X", "dev"], ["-I", "-B"], ["--"]):
+            with self.subTest(flags=flags):
+                self.assertEqual(absolute_script_path(cwd, [sys.executable, *flags, relative, "--data", "input"]), expected)
+        for argv in ([sys.executable, "-m", "module"], [sys.executable, "-c", "x = 1"],
+                     [sys.executable, "-Bc", "x = 1"], [sys.executable, "-", "input"]):
+            self.assertIsNone(absolute_script_path(cwd, argv))
+        self.assertEqual(absolute_script_path(None, [sys.executable, expected]), expected)
+        self.assertIsNone(absolute_script_path(None, [sys.executable, relative]))
+        self.assertEqual(absolute_script_path(cwd, ["bash", "train.sh"]), os.path.join(cwd, "train.sh"))
+        self.assertIsNone(absolute_script_path(cwd, ["bash", "-c", "echo hi"]))
+
+    def test_live_relative_script_and_working_directory(self):
+        with tempfile.TemporaryDirectory(prefix="vital-location-") as directory:
+            relative = os.path.join("research", "train data.py")
+            script = os.path.join(directory, relative)
+            os.makedirs(os.path.dirname(script))
+            with open(script, "w", encoding="utf-8") as output:
+                output.write("import time; time.sleep(30)")
+            with subprocess.Popen([sys.executable, "-B", relative], cwd=directory) as child:
+                try:
+                    process = psutil.Process(child.pid)
+                    created = process.create_time()
+                    cwd, absolute = process_location(child.pid, created)
+                    self.assertEqual(os.path.normcase(cwd), os.path.normcase(directory))
+                    self.assertEqual(os.path.normcase(absolute), os.path.normcase(script))
+                    self.assertEqual(process_location(child.pid, created - 10), (None, None))
+                    details = inspect_process(child.pid, created)
+                    self.assertEqual(os.path.normcase(details["script_path"]), os.path.normcase(script))
+                finally:
+                    child.terminate()
+
+    def test_inaccessible_cwd_preserves_absolute_script(self):
+        script = os.path.abspath("train.py")
+        process = Mock()
+        process.oneshot.return_value = nullcontext()
+        process.cwd.side_effect = psutil.AccessDenied(123)
+        process.cmdline.return_value = [sys.executable, script]
+        process.is_running.return_value = True
+        with patch("sysmon.processes.psutil.Process", return_value=process):
+            self.assertEqual(process_location(123), (None, script))
+            process.cmdline.side_effect = psutil.AccessDenied(123)
+            self.assertEqual(process_location(123), (None, None))
 
 
 class ProcessControlTests(unittest.TestCase):

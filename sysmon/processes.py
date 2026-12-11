@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import time
 from typing import Any, Iterable
 
@@ -135,6 +136,73 @@ def _priority_name(value: int | None) -> str | None:
     return "low" if value > 0 else "high" if value < 0 else "normal"
 
 
+def absolute_script_path(cwd: str | None, argv: list[str]) -> str | None:
+    """Resolve a script operand against the process's current working directory."""
+    if not argv:
+        return None
+    executable = os.path.basename(argv[0]).casefold()
+    script = None
+    if re.fullmatch(r"(?:pythonw?(?:\d+(?:\.\d+)*)?|py)(?:\.exe)?", executable):
+        arguments = iter(argv[1:])
+        for arg in arguments:
+            if arg == "--":
+                script = next(arguments, None)
+                break
+            if arg == "-" or arg.startswith(("-m", "-c")):
+                return None
+            if arg in {"-W", "-X", "--check-hash-based-pycs"}:
+                next(arguments, None)
+            elif arg.startswith(("-W", "-X", "--check-hash-based-pycs=")):
+                continue
+            elif arg.startswith("-"):
+                # Python accepts bundled single-letter switches; -c and -m
+                # consume code/module names instead of a filesystem path.
+                if not arg.startswith("--") and any(flag in arg[1:] for flag in "cmWX"):
+                    return None
+            else:
+                script = arg
+                break
+    elif executable in {"sh", "bash", "dash", "zsh", "ksh", "node", "node.exe"}:
+        if len(argv) > 1 and not argv[1].startswith("-"):
+            script = argv[1]
+        elif len(argv) > 2 and argv[1] == "--":
+            script = argv[2]
+    elif os.path.dirname(argv[0]) and executable.endswith(
+            (".py", ".pyw", ".sh", ".bash", ".js", ".mjs", ".cjs", ".ps1", ".bat", ".cmd")):
+        script = argv[0]
+
+    if not script or script == "-":
+        return None
+    # On Windows a root-relative path needs the drive from cwd.
+    if os.path.isabs(script) and (not psutil.WINDOWS or os.path.splitdrive(script)[0]):
+        return os.path.normpath(script)
+    if cwd and os.path.isabs(cwd):
+        path = os.path.normpath(os.path.join(cwd, script))
+        if os.path.isabs(path):
+            return path
+    return None
+
+
+def process_location(pid: int, create_time: float | None = None) -> tuple[str | None, str | None]:
+    """Read only cwd and argv when the command dialog opens, not while sampling."""
+    try:
+        process = _current_process(pid, create_time) if create_time is not None else psutil.Process(pid)
+        with process.oneshot():
+            try:
+                cwd = process.cwd()
+            except (psutil.AccessDenied, OSError, NotImplementedError):
+                cwd = None
+            try:
+                argv = process.cmdline()
+            except (psutil.AccessDenied, OSError, NotImplementedError):
+                argv = []
+        if process.is_running():
+            return cwd, absolute_script_path(cwd, argv)
+    except (ProcessError, psutil.Error, OSError, ValueError):
+        pass
+    return None, None
+
+
 def inspect_process(
     pid: int, create_time: float, snapshot: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -169,6 +237,7 @@ def inspect_process(
         memory = read("memory", process.memory_info)
         cpu = read("cpu", process.cpu_times)
         io = read("io", process.io_counters)
+    row["script_path"] = absolute_script_path(row["cwd"], row["command"] or [])
     row["memory"] = memory.rss if memory else None
     row["virtual_memory"] = memory.vms if memory else None
     row["cpu_seconds"] = (cpu.user + cpu.system) if cpu else None

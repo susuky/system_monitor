@@ -35,7 +35,7 @@ from .collector import Collector, vllm_launch_command
 from .formatting import memory_speed, number, size
 from .widgets import CommandDataTable, PlainDataTable
 from .settings import DEFAULT_SETTINGS, SettingsError, SettingsWatcher, load_settings, save_language, translate_status
-from .processes import process_tree
+from .processes import process_location, process_tree
 from . import swap as swap_ops
 
 
@@ -182,15 +182,17 @@ class CommandScreen(ModalScreen):
     #command-dialog { width: 90%; height: 85%; border: solid #52ded6;
                       background: #10151c; border-title-color: #52ded6; }
     #command-scroll { height: 1fr; padding: 0 1; overflow-x: hidden; }
-    #command-text { height: auto; }
+    #command-text, #command-location { height: auto; }
+    #command-location { margin-top: 1; }
     CommandScreen .screen--selection { background: #52ded6; color: #10151c; }
     """
 
-    def __init__(self, title, command, language, kill_target=None):
+    def __init__(self, title, command, language, kill_target=None, *, location=None):
         super().__init__()
         self.command_title = title
         self.command = command
         self.kill_target = kill_target
+        self.location = location
         self._bindings.key_to_bindings["escape"] = [
             Binding("escape", "dismiss", "Back" if language == "en" else "返回", key_display="Esc")
         ]
@@ -207,6 +209,8 @@ class CommandScreen(ModalScreen):
             dialog.border_title = self.command_title
             with VerticalScroll(id="command-scroll"):
                 yield Static(Text(self.command, overflow="fold", no_wrap=False), id="command-text")
+                if self.location:
+                    yield Static(self.location, id="command-location")
             yield Footer()
 
     def on_mount(self):
@@ -219,21 +223,18 @@ class CommandScreen(ModalScreen):
                 and self._selecting and self._select_start
                 and (isinstance(event, events.MouseMove) or event.button == 1)):
             widget, offset = self.get_widget_and_offset_at(event.screen_x, event.screen_y)
-            if widget is self._select_start[0] and widget.id == "command-text" and offset is not None:
+            if widget is self._select_start[0] and widget.id in {"command-text", "command-location"} and offset is not None:
                 self._select_end = (widget, event.screen_offset, offset)
                 widget.selection_updated(self.selections.get(widget))
         super()._forward_event(event)
 
     def action_copy_text(self):
-        command_widget = self.query_one("#command-text")
-        selection = self.selections.get(command_widget)
-        text = command_widget.get_selection(selection)[0] if selection else self.command
-        self.app.copy_to_clipboard(text)
+        self.app.copy_to_clipboard(self.get_selected_text() or self.command)
 
     def on_click(self, event):
         if event.button == 3:
             widget, _ = self.get_widget_at(event.screen_x, event.screen_y)
-            if widget.id != "command-text" or "offset" not in event.style.meta:
+            if widget.id not in {"command-text", "command-location"} or "offset" not in event.style.meta:
                 event.stop()
                 self.dismiss()
 
@@ -1501,8 +1502,23 @@ class SystemMonitorApp(App):
                     pid, args = launch
                     label = self.t("上層程序", "Ancestor process")
                     command += f"\n\n{label} PID {pid}\n{clean(args)}"
+        created = process.get("create_time")
+        if created is None and self.snapshot:
+            owner = next((p for p in self.snapshot["processes"] if p["pid"] == process["pid"]), None)
+            if owner:
+                created = owner.get("create_time")
+        cwd, script = process_location(process["pid"], created)
+        location = Text(overflow="fold", no_wrap=False)
+        if cwd:
+            location.append(self.t("工作目錄", "Working directory") + "\n", style=MUTED)
+            location.append(cwd)
+        if script:
+            if location:
+                location.append("\n")
+            location.append(self.t("腳本絕對路徑", "Absolute script path") + "\n", style=MUTED)
+            location.append(script, style=CYAN)
         target = process if allow_kill and process.get("create_time") is not None else None
-        self.push_screen(CommandScreen(title, command, self.language, target))
+        self.push_screen(CommandScreen(title, command, self.language, target, location=location))
 
     def process_for_row(self, table, row_key):
         pid = int(str(table.get_cell(row_key, "pid")))
