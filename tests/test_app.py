@@ -188,6 +188,7 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(child.poll())
 
                 await pilot.press("enter", "k")
+                await pilot.pause()
                 self.assertIsInstance(app.screen, KillScreen)
                 self.assertTrue(await pilot.click("#kill-confirm"))
                 self.assertNotEqual(await asyncio.to_thread(child.wait, 5), 0)

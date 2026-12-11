@@ -31,7 +31,8 @@ def directory_usage(path, mountpoints=(), cancelled=lambda: False):
 
     def inspect(entry):
         try:
-            info = entry.stat(follow_symlinks=False)
+            # Windows DirEntry.stat omits volume and file identity.
+            info = os.stat(entry.path, follow_symlinks=False) if os.name == "nt" else entry.stat(follow_symlinks=False)
         except OSError:
             return None, False, 1, False
         directory = stat.S_ISDIR(info.st_mode)
