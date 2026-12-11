@@ -4,7 +4,7 @@ import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import patch, PropertyMock
 
 from textual.widgets import DataTable, Static
 from scripts.capture_demo import DemoApp, demo_snapshot
@@ -108,6 +108,29 @@ class SwapScreenTests(unittest.IsolatedAsyncioTestCase):
                 await pilot.press("v")
                 self.assertIsInstance(app.screen,SwapScreen)
                 await pilot.press("escape")
+
+    async def test_repeated_mouse_navigation(self):
+        app = DemoApp(language="en")
+        with patch("sysmon.screens.swap_ops.linux_swap_devices", return_value=[]), patch("sysmon.screens.swap_ops.swap_devices", return_value=[]):
+            async with app.run_test(size=(180,44)) as pilot:
+                app.accept_snapshot(self.snapshot())
+                await pilot.pause()
+                driver = app._driver
+                with patch.object(type(driver), "is_headless", new_callable=PropertyMock, return_value=False), patch.object(driver, "write") as write:
+                    for _ in range(20):
+                        await pilot.click(app.query_one("#summary-memory"), offset=(3,4))
+                        await pilot.pause()
+                        self.assertIsInstance(app.screen, SwapScreen)
+                        table = app.screen.query_one("#swap-processes", DataTable)
+                        await pilot.click(table, offset=(3,table.header_height))
+                        await pilot.pause()
+                        self.assertIsInstance(app.screen, CommandScreen)
+                        await right_click(pilot, app.screen.query_one("#command-dialog"), (0,1))
+                        self.assertIsInstance(app.screen, SwapScreen)
+                        await right_click(pilot, app.screen.query_one("#swap-processes", DataTable), (3,1))
+                        self.assertNotIsInstance(app.screen, SwapScreen)
+                        self.assertTrue(app.is_running)
+                    self.assertFalse(any("1002" in str(c) or "1003" in str(c) for c in write.call_args_list))
 
     async def test_clear_only_after_confirmation(self):
         app = DemoApp(language="en")

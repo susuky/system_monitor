@@ -210,19 +210,6 @@ class CommandScreen(ModalScreen):
     def on_mount(self):
         self.query_one("#command-scroll").focus()
 
-    def on_screen_resume(self):
-        # Request button-motion explicitly for SSH terminal clients.
-        driver = self.app._driver
-        if driver is not None and not driver.is_headless:
-            driver.write("\x1b[?1003l\x1b[?1002h")
-            driver.flush()
-
-    def on_screen_suspend(self):
-        driver = self.app._driver
-        if driver is not None and not driver.is_headless:
-            driver.write("\x1b[?1002l\x1b[?1003h")
-            driver.flush()
-
     def _forward_event(self, event):
         # A terminal may coalesce drag motion. Use the release position as well
         # as intermediate motion to preserve the user's exact selection.
@@ -373,6 +360,16 @@ class SystemMonitorApp(App):
         *[Binding(str(i), f"page('{name}')", name, show=False) for i, name in enumerate(
             ("overview", "cpu", "processes", "gpu", "storage", "hardware"), 1)],
     ]
+
+    def get_driver_class(self):
+        driver_class = super().get_driver_class()
+        if SYSTEM != "Windows":
+            from .terminal import LinuxMouseDriver
+            from textual.drivers.linux_driver import LinuxDriver
+
+            if driver_class is LinuxDriver:
+                return LinuxMouseDriver
+        return driver_class
 
     def __init__(self, interval=1.0, language="zh-TW", demo_gpus=0, settings=None):
         super().__init__()
