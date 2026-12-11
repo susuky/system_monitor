@@ -17,68 +17,103 @@ def _path_key(path):
     return os.path.normcase(os.path.abspath(path))
 
 
-def directory_usage(path, mountpoints=(), cancelled=lambda: False):
-    """Yield direct children with recursive sizes; never traverse other mounts or links.
+class DiskTree:
+    """One recursive traversal, retaining directory totals rather than every file."""
 
-    Linux reports allocated blocks, Windows reports logical file bytes. Cancellation
-    is checked during traversal, so closing the explorer stops filesystem work.
-    """
-    root = _path_key(path)
-    device = os.stat(path).st_dev
-    excluded = {_path_key(mount) for mount in mountpoints} - {root}
-    # Only files with multiple links need tracking. Count an allocated inode once.
-    linked = set()
+    def __init__(self, path, mountpoints=()):
+        self.root = os.path.abspath(path)
+        self.device = os.stat(self.root).st_dev
+        self.excluded = {_path_key(mount) for mount in mountpoints} - {_path_key(self.root)}
+        self.directories = {}
+        self.duplicates = set()
+        self._linked = set()
 
-    def inspect(entry):
+    def inspect(self, entry, cached=False):
         try:
             # Windows DirEntry.stat omits volume and file identity.
             info = os.stat(entry.path, follow_symlinks=False) if os.name == "nt" else entry.stat(follow_symlinks=False)
         except OSError:
-            return None, False, 1, False
+            return DiskEntry(entry.path, None, False, 1)
         directory = stat.S_ISDIR(info.st_mode)
         reparse = getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
-        if info.st_dev != device or _path_key(entry.path) in excluded or reparse:
-            return 0, False, 0, True
+        if (info.st_dev != self.device or reparse
+                or (directory and self.excluded and _path_key(entry.path) in self.excluded)):
+            return None
         if not directory and info.st_nlink > 1 and info.st_ino:
-            key = (info.st_dev, info.st_ino)
-            if key in linked:
-                return 0, False, 0, False
-            linked.add(key)
+            if cached:
+                if entry.path in self.duplicates:
+                    return DiskEntry(entry.path, 0, False)
+            else:
+                key = (info.st_dev, info.st_ino)
+                if key in self._linked:
+                    self.duplicates.add(entry.path)
+                    return DiskEntry(entry.path, 0, False)
+                self._linked.add(key)
         allocated = getattr(info, "st_blocks", None)
         amount = allocated * 512 if allocated is not None else (0 if directory else info.st_size)
-        return amount, directory, 0, False
+        return DiskEntry(entry.path, amount, directory)
 
-    def subtree(entry):
-        amount, directory, errors, skip = inspect(entry)
-        if skip or not directory:
-            return amount, directory, errors, skip
-        total = amount or 0
-        pending = [entry.path]
-        while pending:
-            if cancelled():
-                return None, directory, errors, False
+    def children(self, path, cancelled, cached=False):
+        with os.scandir(path) as children:
+            for entry in children:
+                if cancelled():
+                    return
+                row = self.inspect(entry, cached)
+                if row is not None:
+                    yield row
+
+    def subtree(self, root, cancelled):
+        stack = [(root, None)]
+        while stack and not cancelled():
+            row, children = stack.pop()
+            if children is not None:
+                total = row.size or 0
+                errors = row.errors
+                for child in children:
+                    result = self.directories[child.path]
+                    total += result.size or 0
+                    errors += result.errors
+                self.directories[row.path] = DiskEntry(row.path, total, True, errors)
+                continue
+            total, errors, folders = row.size or 0, row.errors, []
             try:
-                with os.scandir(pending.pop()) as children:
-                    for child in children:
-                        if cancelled():
-                            return None, directory, errors, False
-                        value, is_dir, failed, skip_child = inspect(child)
-                        if skip_child:
-                            continue
-                        total += value or 0
-                        errors += failed
-                        if is_dir:
-                            pending.append(child.path)
+                for child in self.children(row.path, cancelled):
+                    if child.directory:
+                        folders.append(child)
+                    else:
+                        total += child.size or 0
+                        errors += child.errors
             except OSError:
                 errors += 1
-        return total, directory, errors, False
+            stack.append((DiskEntry(row.path, total, True, errors), folders))
+            stack.extend((folder, None) for folder in reversed(folders))
+        return self.directories.get(root.path)
 
-    with os.scandir(path) as children:
-        for entry in children:
+    def scan(self, cancelled=lambda: False, *, preview=False):
+        """Publish a shallow preview, then completed direct-child totals."""
+        rows = list(self.children(self.root, cancelled))
+        if cancelled():
+            return
+        if preview:
+            yield [DiskEntry(row.path, None, True) if row.directory else row for row in rows]
+        for row in rows:
             if cancelled():
                 return
-            amount, directory, errors, skip = subtree(entry)
+            result = self.subtree(row, cancelled) if row.directory else row
             if cancelled():
                 return
-            if not skip:
-                yield DiskEntry(entry.path, amount, directory, errors)
+            if result is not None and (row.directory or not preview):
+                yield [result]
+        self._linked.clear()
+
+    def cached_children(self, path, cancelled):
+        """Only enumerate direct children; cached directory totals are reused."""
+        return [self.directories.get(row.path, DiskEntry(row.path, None, True)) if row.directory else row
+                for row in self.children(path, cancelled, cached=True)]
+
+
+def directory_usage(path, mountpoints=(), cancelled=lambda: False):
+    """Yield direct children with recursive sizes; never traverse other mounts or links."""
+    tree = DiskTree(path, mountpoints)
+    for batch in tree.scan(cancelled):
+        yield from batch

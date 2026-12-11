@@ -11,15 +11,17 @@ from pathlib import Path
 import time
 
 from rich.text import Text
-from textual import on, work
+from textual import events, on, work
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Grid, Horizontal, Vertical, VerticalScroll
+from textual.coordinate import Coordinate
 from textual.screen import ModalScreen
 from textual.widgets import Button, Checkbox, DataTable, Footer, Input, Select, Static
 
 from .formatting import number, size
-from .disk_usage import directory_usage
+from .disk_usage import DiskTree
+from .widgets import PlainDataTable
 
 
 RULE_NAMES = {
@@ -81,6 +83,7 @@ class DiskScreen(MonitorScreen):
         self.root = self.path = disk["mountpoint"]
         self.entries = {}
         self.cache = {}
+        self.trees = []
         self.scan_token = Event()
         for key, action, label in (
             ("backspace", "parent", self.t("上層", "Up")),
@@ -99,7 +102,7 @@ class DiskScreen(MonitorScreen):
                 f"  {self.t('已用', 'Used')} {size(d['used'])} / {size(d['total'])} ({number(d['percent'], '%')})",
                 f"  {self.t('剩餘', 'Free')} {size(d['free'])}"
             ), id="disk-capacity")
-            yield DataTable(id="disk-table", zebra_stripes=True, cursor_type="row")
+            yield PlainDataTable(id="disk-table", zebra_stripes=True, cursor_type="row")
             yield Static(id="disk-status")
             yield Footer()
 
@@ -113,6 +116,17 @@ class DiskScreen(MonitorScreen):
 
     def on_unmount(self):
         self.scan_token.set()
+
+    def _forward_event(self, event):
+        if isinstance(event, (events.MouseDown, events.MouseUp, events.Click)) and event.button == 3:
+            if isinstance(event, events.Click):
+                if self.path == self.root:
+                    self.scan_token.set()
+                    self.dismiss()
+                else:
+                    self.action_parent()
+            return
+        super()._forward_event(event)
 
     def open_path(self, path, refresh=False):
         self.scan_token.set()
@@ -129,37 +143,55 @@ class DiskScreen(MonitorScreen):
 
     @work(thread=True, exclusive=True, exit_on_error=False)
     def scan(self, path, token):
-        rows = []
-        published = time.monotonic()
+        rows = {}
+        published = 0.0
         try:
-            for row in directory_usage(path, self.mountpoints, token.is_set):
-                rows.append(row)
-                if time.monotonic() - published >= 0.6 and not token.is_set():
-                    self.app.call_from_thread(self.show_usage, token, list(rows), False)
+            existing = next((tree for tree in self.trees if path in tree.directories), None)
+            if existing is not None:
+                children = existing.cached_children(path, token.is_set)
+                if not token.is_set():
+                    self.app.call_from_thread(self.show_usage, token, children, True)
+                return
+            tree = DiskTree(path, self.mountpoints)
+            for batch in tree.scan(token.is_set, preview=True):
+                rows.update((row.path, row) for row in batch)
+                if time.monotonic() - published >= 0.3 and not token.is_set():
+                    self.app.call_from_thread(self.show_usage, token, list(rows.values()), False)
                     published = time.monotonic()
             if not token.is_set():
-                self.app.call_from_thread(self.show_usage, token, rows, True)
+                self.app.call_from_thread(self.show_usage, token, list(rows.values()), True, None, tree)
         except OSError as error:
             if not token.is_set():
-                self.app.call_from_thread(self.show_usage, token, rows, True, str(error))
+                self.app.call_from_thread(self.show_usage, token, list(rows.values()), True, str(error))
 
-    def show_usage(self, token, rows, done, error=None):
+    def show_usage(self, token, rows, done, error=None, tree=None):
         if token is not self.scan_token or token.is_set() or not self.is_mounted:
             return
-        table = self.query_one("#disk-table", DataTable)
+        table = self.query_one("#disk-table", PlainDataTable)
         selected = table.coordinate_to_cell_key(table.cursor_coordinate).row_key.value if table.row_count else None
         ordered = sorted(rows, key=lambda row: (-(row.size if row.size is not None else -1), row.path.casefold()))
+        previous = self.entries
         self.entries = {row.path: row for row in ordered}
-        table.clear()
         total = self.disk["total"]
-        for row in ordered:
-            name = plain(os.path.basename(row.path)) or row.path
-            label = Text(("▸ " if row.directory else "  ") + name, style="#52ded6" if row.directory else "")
-            amount = ("≥ " if row.errors and row.size is not None else "") + size(row.size)
-            percent = number(100 * row.size / total, "%") if row.size is not None and total else "—"
-            table.add_row(label, amount, percent, key=row.path)
-        if selected in self.entries:
-            table.move_cursor(row=list(self.entries).index(selected), animate=False)
+        with self.app.batch_update():
+            for key in previous.keys() - self.entries.keys():
+                table.remove_row(key)
+            for row in ordered:
+                if previous.get(row.path) == row:
+                    continue
+                name = plain(os.path.basename(row.path)) or row.path
+                label = Text(("▸ " if row.directory else "  ") + name, style="#52ded6" if row.directory else "")
+                amount = ("≥ " if row.errors and row.size is not None else "") + size(row.size)
+                percent = number(100 * row.size / total, "%") if row.size is not None and total else "—"
+                if row.path in previous:
+                    table.update_cell(row.path, "size", Text(amount), update_width=True)
+                    table.update_cell(row.path, "percent", Text(percent), update_width=True)
+                else:
+                    table.add_row(label, Text(amount), Text(percent), key=row.path)
+            if list(previous) != list(self.entries):
+                table.order_by_row_keys(self.entries)
+            if selected in self.entries:
+                table.set_reactive(DataTable.cursor_coordinate, Coordinate(table.get_row_index(selected), table.cursor_column))
         status = self.t(f"{len(rows)} 個項目", f"{len(rows)} items")
         errors = sum(row.errors for row in rows)
         if errors:
@@ -170,6 +202,8 @@ class DiskScreen(MonitorScreen):
             status += self.t(" · 掃描中…", " · Scanning…")
         else:
             self.cache[self.path] = rows
+            if tree is not None:
+                self.trees.append(tree)
         self.query_one("#disk-status", Static).update(Text(status))
 
     def action_parent(self):
@@ -178,6 +212,7 @@ class DiskScreen(MonitorScreen):
 
     def action_rescan(self):
         self.cache.clear()
+        self.trees.clear()
         self.open_path(self.path, refresh=True)
 
     def action_open_folder(self):

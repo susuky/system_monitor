@@ -155,6 +155,9 @@ def short_command(command, name):
 
 
 class DashboardScreen(Screen):
+    def on_screen_resume(self):
+        self.call_after_refresh(self.app.draw)
+
     def _forward_event(self, event):
         # Footer keys act on mouse-down and table rows consume clicks.
         if isinstance(event, (events.MouseDown, events.MouseUp, events.Click)) and event.button == 3:
@@ -207,15 +210,29 @@ class CommandScreen(ModalScreen):
     def on_mount(self):
         self.query_one("#command-scroll").focus()
 
+    def on_screen_resume(self):
+        # Request button-motion explicitly for SSH terminal clients.
+        driver = self.app._driver
+        if driver is not None and not driver.is_headless:
+            driver.write("\x1b[?1003l\x1b[?1002h")
+            driver.flush()
+
+    def on_screen_suspend(self):
+        driver = self.app._driver
+        if driver is not None and not driver.is_headless:
+            driver.write("\x1b[?1002l\x1b[?1003h")
+            driver.flush()
+
     def _forward_event(self, event):
         # A terminal may coalesce drag motion. Use the release position as well
         # as intermediate motion to preserve the user's exact selection.
-        if (isinstance(event, events.MouseUp) and not event.is_forwarded
-                and event.button == 1 and self._selecting and self._select_start
-                and self._mouse_down_offset != event.screen_offset):
+        if (isinstance(event, (events.MouseMove, events.MouseUp)) and not event.is_forwarded
+                and self._selecting and self._select_start
+                and (isinstance(event, events.MouseMove) or event.button == 1)):
             widget, offset = self.get_widget_and_offset_at(event.screen_x, event.screen_y)
             if widget is self._select_start[0] and widget.id == "command-text" and offset is not None:
                 self._select_end = (widget, event.screen_offset, offset)
+                widget.selection_updated(self.selections.get(widget))
         super()._forward_event(event)
 
     def action_copy_text(self):
@@ -385,6 +402,7 @@ class SystemMonitorApp(App):
         self.table_scroll = {}
         self.overview_cursor_key = None
         self.overview_selected = False
+        self.filesystem_mounts = ()
 
     def update_text(self, identifier, content, *, layout=False):
         widget = self.query_one(f"#{identifier}", Static)
@@ -750,6 +768,9 @@ class SystemMonitorApp(App):
             self.call_after_refresh(self.draw)
 
     def draw(self):
+        # Sampling and recording continue, but hidden tables need not redraw.
+        if self.screen is not self.default_screen:
+            return
         if not self.snapshot:
             if self.sampling_error:
                 self.draw_error()
@@ -872,8 +893,10 @@ class SystemMonitorApp(App):
             cell.align("right", capacity_width)
             heading.append(" " * gap).append_text(cell)
         lines = [aligned(heading, usage_heading, width)]
-        for disk in self.sorted_rows("filesystems", self.snapshot["disks"], dict.get):
-            row = Text.assemble((clean(disk["mountpoint"]), Style(color=CYAN, underline=True)))
+        disks = self.sorted_rows("filesystems", self.snapshot["disks"], dict.get)
+        self.filesystem_mounts = tuple(disk["mountpoint"] for disk in disks)
+        for disk in disks:
+            row = Text(clean(disk["mountpoint"]))
             error = Text(self.status(disk.get("error")), style=MUTED)
             if error:
                 error_mount_width = min(mount_width, max(3, width - gap - error.cell_len))
@@ -889,7 +912,6 @@ class SystemMonitorApp(App):
                 if percent is not None and bar_width >= 4:
                     usage = Text.assemble(meter(percent, bar_width, MINT), " ", usage)
                 aligned(row, usage, width)
-            row.stylize(Style(meta={"@click": f"app.disk_details({disk['mountpoint']!r})"}))
             lines.append(row)
         self.update_block("filesystems", Text("\n", no_wrap=True, overflow="ellipsis").join(lines))
 
@@ -1514,6 +1536,16 @@ class SystemMonitorApp(App):
             if isinstance(self.screen, CommandScreen):
                 self.screen.dismiss()
             self.notify(self.t(f"已送出強制結束指令給 PID {pid}", f"Kill sent to PID {pid}"))
+
+    @on(events.Click, "#filesystems")
+    def filesystem_clicked(self, event):
+        if event.button != 1:
+            return
+        widget = self.query_one("#filesystems", Static)
+        offset = event.get_content_offset(widget)
+        if offset is not None and 1 <= offset.y <= len(self.filesystem_mounts):
+            event.stop()
+            self.action_disk_details(self.filesystem_mounts[offset.y - 1])
 
     def action_disk_details(self, mountpoint):
         if not self.snapshot:
