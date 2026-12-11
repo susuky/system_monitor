@@ -527,8 +527,7 @@ class ToolsScreen(MonitorScreen):
     def choose(self, event):
         event.stop()
         action = event.button.id.removeprefix("tool-")
-        self.dismiss()
-        self.app.call_after_refresh(getattr(self.app, "action_" + action))
+        self.dismiss(action)
 
 
 class SettingsScreen(MonitorScreen):

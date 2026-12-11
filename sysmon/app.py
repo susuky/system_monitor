@@ -363,7 +363,7 @@ class SystemMonitorApp(App):
 
     def get_driver_class(self):
         driver_class = super().get_driver_class()
-        if SYSTEM != "Windows":
+        if os.name != "nt":
             from .terminal import LinuxMouseDriver
             from textual.drivers.linux_driver import LinuxDriver
 
@@ -1679,7 +1679,11 @@ class SystemMonitorApp(App):
     def action_tools(self):
         from .screens import ToolsScreen
         self._tool_target = self.selected_process()
-        self.push_screen(ToolsScreen(self.language))
+        self.push_screen(ToolsScreen(self.language), self._tool_chosen)
+
+    def _tool_chosen(self, action):
+        if action is not None:
+            getattr(self, "action_" + action)()
 
     def action_settings(self):
         from .screens import SettingsScreen
