@@ -178,6 +178,7 @@ class CommandScreen(ModalScreen):
                       background: #10151c; border-title-color: #52ded6; }
     #command-scroll { height: 1fr; padding: 0 1; overflow-x: hidden; }
     #command-text { height: auto; }
+    CommandScreen .screen--selection { background: #52ded6; color: #10151c; }
     """
 
     def __init__(self, title, command, language, kill_target=None):
@@ -205,6 +206,23 @@ class CommandScreen(ModalScreen):
 
     def on_mount(self):
         self.query_one("#command-scroll").focus()
+
+    def _forward_event(self, event):
+        # A terminal may coalesce drag motion. Use the release position as well
+        # as intermediate motion to preserve the user's exact selection.
+        if (isinstance(event, events.MouseUp) and not event.is_forwarded
+                and event.button == 1 and self._selecting and self._select_start
+                and self._mouse_down_offset != event.screen_offset):
+            widget, offset = self.get_widget_and_offset_at(event.screen_x, event.screen_y)
+            if widget is self._select_start[0] and widget.id == "command-text" and offset is not None:
+                self._select_end = (widget, event.screen_offset, offset)
+        super()._forward_event(event)
+
+    def action_copy_text(self):
+        command_widget = self.query_one("#command-text")
+        selection = self.selections.get(command_widget)
+        text = command_widget.get_selection(selection)[0] if selection else self.command
+        self.app.copy_to_clipboard(text)
 
     def on_click(self, event):
         if event.button == 3:
@@ -855,7 +873,7 @@ class SystemMonitorApp(App):
             heading.append(" " * gap).append_text(cell)
         lines = [aligned(heading, usage_heading, width)]
         for disk in self.sorted_rows("filesystems", self.snapshot["disks"], dict.get):
-            row = Text(clean(disk["mountpoint"]))
+            row = Text.assemble((clean(disk["mountpoint"]), Style(color=CYAN, underline=True)))
             error = Text(self.status(disk.get("error")), style=MUTED)
             if error:
                 error_mount_width = min(mount_width, max(3, width - gap - error.cell_len))
@@ -871,6 +889,7 @@ class SystemMonitorApp(App):
                 if percent is not None and bar_width >= 4:
                     usage = Text.assemble(meter(percent, bar_width, MINT), " ", usage)
                 aligned(row, usage, width)
+            row.stylize(Style(meta={"@click": f"app.disk_details({disk['mountpoint']!r})"}))
             lines.append(row)
         self.update_block("filesystems", Text("\n", no_wrap=True, overflow="ellipsis").join(lines))
 
@@ -1495,6 +1514,24 @@ class SystemMonitorApp(App):
             if isinstance(self.screen, CommandScreen):
                 self.screen.dismiss()
             self.notify(self.t(f"已送出強制結束指令給 PID {pid}", f"Kill sent to PID {pid}"))
+
+    def action_disk_details(self, mountpoint):
+        if not self.snapshot:
+            return
+        disk = next((d for d in self.snapshot["disks"]
+                     if d["mountpoint"] == mountpoint), None)
+        if disk is not None:
+            from .screens import DiskScreen
+            self.push_screen(DiskScreen(disk, [d["mountpoint"] for d in self.snapshot["disks"]], self.language))
+
+    @on(DataTable.RowSelected, "#storage-filesystems")
+    def disk_selected(self, event):
+        if not self.snapshot:
+            return
+        disk = next((d for d in self.snapshot["disks"]
+                     if str((d["mountpoint"], d["device"])) == event.row_key.value), None)
+        if disk is not None:
+            self.action_disk_details(disk["mountpoint"])
 
     @on(DataTable.RowSelected, "#overview-processes")
     @on(DataTable.RowSelected, "#process-table")

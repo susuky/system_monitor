@@ -5,6 +5,8 @@ from __future__ import annotations
 from copy import deepcopy
 from datetime import datetime
 import math
+import os
+from threading import Event
 from pathlib import Path
 import time
 
@@ -17,6 +19,7 @@ from textual.screen import ModalScreen
 from textual.widgets import Button, Checkbox, DataTable, Footer, Input, Select, Static
 
 from .formatting import number, size
+from .disk_usage import directory_usage
 
 
 RULE_NAMES = {
@@ -62,6 +65,135 @@ class MonitorScreen(ModalScreen):
 
     def t(self, zh, en):
         return en if self.language == "en" else zh
+
+
+class DiskScreen(MonitorScreen):
+    DEFAULT_CSS = """
+    #disk-path, #disk-capacity, #disk-status { height: auto; }
+    #disk-table { height: 1fr; }
+    #disk-status { color: #a3b5c5; }
+    """
+
+    def __init__(self, disk, mountpoints, language="zh-TW"):
+        super().__init__(language)
+        self.disk = dict(disk)
+        self.mountpoints = tuple(mountpoints)
+        self.root = self.path = disk["mountpoint"]
+        self.entries = {}
+        self.cache = {}
+        self.scan_token = Event()
+        for key, action, label in (
+            ("backspace", "parent", self.t("上層", "Up")),
+            ("r", "rescan", self.t("重掃", "Rescan")),
+            ("enter", "open_folder", self.t("開啟", "Open")),
+        ):
+            self._bindings.key_to_bindings[key] = [Binding(key, action, label, key_display=key.title())]
+
+    def compose(self):
+        with Vertical(classes="monitor-dialog") as dialog:
+            dialog.border_title = self.t("磁碟空間", "Disk usage")
+            yield Static(id="disk-path")
+            d = self.disk
+            yield Static(Text.assemble(
+                (plain(d.get("device") or "—") + "  " + plain(d.get("fstype") or "—"), "bold"),
+                f"  {self.t('已用', 'Used')} {size(d['used'])} / {size(d['total'])} ({number(d['percent'], '%')})",
+                f"  {self.t('剩餘', 'Free')} {size(d['free'])}"
+            ), id="disk-capacity")
+            yield DataTable(id="disk-table", zebra_stripes=True, cursor_type="row")
+            yield Static(id="disk-status")
+            yield Footer()
+
+    def on_mount(self):
+        table = self.query_one("#disk-table", DataTable)
+        table.add_column(self.t("名稱", "Name"), key="name")
+        table.add_column(self.t("佔用空間", "Allocated") if os.name != "nt" else self.t("檔案大小", "File size"), key="size")
+        table.add_column(self.t("磁碟容量%", "Volume %"), key="percent")
+        table.focus()
+        self.open_path(self.root)
+
+    def on_unmount(self):
+        self.scan_token.set()
+
+    def open_path(self, path, refresh=False):
+        self.scan_token.set()
+        self.scan_token = Event()
+        self.path = path
+        self.query_one("#disk-path", Static).update(Text(path, style="bold #52ded6"))
+        self.query_one("#disk-table", DataTable).clear()
+        self.entries = {}
+        if path in self.cache and not refresh:
+            self.show_usage(self.scan_token, self.cache[path], True)
+            return
+        self.query_one("#disk-status", Static).update(self.t("掃描中…", "Scanning…"))
+        self.scan(path, self.scan_token)
+
+    @work(thread=True, exclusive=True, exit_on_error=False)
+    def scan(self, path, token):
+        rows = []
+        published = time.monotonic()
+        try:
+            for row in directory_usage(path, self.mountpoints, token.is_set):
+                rows.append(row)
+                if time.monotonic() - published >= 0.6 and not token.is_set():
+                    self.app.call_from_thread(self.show_usage, token, list(rows), False)
+                    published = time.monotonic()
+            if not token.is_set():
+                self.app.call_from_thread(self.show_usage, token, rows, True)
+        except OSError as error:
+            if not token.is_set():
+                self.app.call_from_thread(self.show_usage, token, rows, True, str(error))
+
+    def show_usage(self, token, rows, done, error=None):
+        if token is not self.scan_token or token.is_set() or not self.is_mounted:
+            return
+        table = self.query_one("#disk-table", DataTable)
+        selected = table.coordinate_to_cell_key(table.cursor_coordinate).row_key.value if table.row_count else None
+        ordered = sorted(rows, key=lambda row: (-(row.size if row.size is not None else -1), row.path.casefold()))
+        self.entries = {row.path: row for row in ordered}
+        table.clear()
+        total = self.disk["total"]
+        for row in ordered:
+            name = plain(os.path.basename(row.path)) or row.path
+            label = Text(("▸ " if row.directory else "  ") + name, style="#52ded6" if row.directory else "")
+            amount = ("≥ " if row.errors and row.size is not None else "") + size(row.size)
+            percent = number(100 * row.size / total, "%") if row.size is not None and total else "—"
+            table.add_row(label, amount, percent, key=row.path)
+        if selected in self.entries:
+            table.move_cursor(row=list(self.entries).index(selected), animate=False)
+        status = self.t(f"{len(rows)} 個項目", f"{len(rows)} items")
+        errors = sum(row.errors for row in rows)
+        if errors:
+            status += self.t(f" · {errors} 個項目無法讀取", f" · {errors} unreadable")
+        if error:
+            status += " · " + plain(error)
+        elif not done:
+            status += self.t(" · 掃描中…", " · Scanning…")
+        else:
+            self.cache[self.path] = rows
+        self.query_one("#disk-status", Static).update(Text(status))
+
+    def action_parent(self):
+        if self.path != self.root:
+            self.open_path(os.path.dirname(self.path))
+
+    def action_rescan(self):
+        self.cache.clear()
+        self.open_path(self.path, refresh=True)
+
+    def action_open_folder(self):
+        table = self.query_one("#disk-table", DataTable)
+        if table.row_count:
+            key = table.coordinate_to_cell_key(table.cursor_coordinate).row_key.value
+            self.open_entry(key)
+
+    @on(DataTable.RowSelected, "#disk-table")
+    def folder_selected(self, event):
+        self.open_entry(event.row_key.value)
+
+    def open_entry(self, key):
+        row = self.entries.get(key)
+        if row and row.directory:
+            self.open_path(row.path)
 
 
 class ToolsScreen(MonitorScreen):

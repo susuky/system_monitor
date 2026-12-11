@@ -208,7 +208,7 @@ Click a column heading to sort. Click it again to reverse the order, and a third
 | `Home` / `End` | Jump to the beginning / end of the table's columns |
 | `Enter` | Open the selected process's full command |
 | `k` | Force-end the selected process in Overview or Processes after confirmation |
-| `Ctrl+C` | Copy selected text in the full-command window; quit elsewhere |
+| `Ctrl+C` | Copy selected text (or the entire command if nothing is selected); quit elsewhere |
 | `q` or right-click | Quit from the main screen |
 
 Use the `>1%` checkbox in Overview or CPU to show only busy cores. Overview lists the top 100 processes. The Processes tab lists all matching processes, and the GPU tab lists compute and graphics processes.
@@ -377,6 +377,7 @@ vital --json --demo-gpus 4 -i 1 -n 3
 
 ## Metrics and Sensors
 
+- Click a mount in the Overview or Disk / Network table to explore directory sizes. Enter opens a directory, Backspace goes up, R rescans, and Esc closes the explorer. Scanning runs only while requested.
 - Sizes use binary units: KiB, MiB, and GiB. Disks list used, free, and total space, in that order.
 - The memory bar separates ordinary used RAM, shared RAM, cache, and free RAM. The used total above it includes shared RAM. Cache combines buffers and reclaimable kernel cache (`SReclaimable`), with shared RAM deducted so the segments add up to total RAM.
 - Available RAM is the operating system's estimate of memory usable by new processes, shown separately. Text output, the Hardware tab, and JSON retain raw fields: used is `total - available`, raw cache includes shared RAM, and buffers are separate. These raw categories differ from the bar's segments. Unsupported memory fields on Windows appear as `—`, or `null` in JSON.
