@@ -215,6 +215,10 @@ Use the `>1%` checkbox in Overview or CPU to show only busy cores. Overview list
 
 The full-command window wraps long commands. Drag to select text and use arrow keys, `PageUp` / `PageDown`, or `Home` / `End` to scroll. Right-click a blank area to close it. Clicking a PID or process name in Overview's GPU panel also opens its full command. The full-command window opened from the Overview or Processes list also has a clickable **Kill** action.
 
+## Swap / page files
+
+Click Swap in the Memory card or press `v` to inspect device capacity, paging rates and processes ranked by swap use. Linux reads VmSwap; on Windows the process ranking is private commit and the paging rates include file-backed pages. On Linux, select **C Clear Swap**, confirm the available RAM and authenticate if prompted. Vital moves pages back into RAM and re-enables the original active swap devices.
+
 ## Process Investigation
 
 Select a process and press `d` to inspect its executable, working directory, parent, elapsed time, priority, memory, threads, open files, network connections, and GPU allocation. **Refresh** reads the current details again.

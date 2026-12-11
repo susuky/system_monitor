@@ -292,7 +292,8 @@ def processes(previous):
             current[identity] = stamp, cpu_time
             rows.append({
                 "pid": pid, "ppid": entry.parent_pid, "name": name, "user": user, "status": status, "cpu": cpu,
-                "memory": entry.working_set, "threads": entry.threads, "command": command,
+                "memory": entry.working_set, "private_commit": entry.memory_counters[6],
+                "threads": entry.threads, "command": command,
                 "create_time": (entry.created - _UNIX_EPOCH) / _TICKS_PER_SECOND,
             })
         if not entry.next_entry:

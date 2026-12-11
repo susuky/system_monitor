@@ -423,7 +423,8 @@ class SystemMonitorApp(App):
 
     def check_action(self, action, parameters):
         # Let the modal's copy binding handle Ctrl+C before the app's quit action.
-        return not (action == "quit" and isinstance(self.screen, CommandScreen))
+        return not (action == "quit" and (isinstance(self.screen, CommandScreen)
+                                       or getattr(self.screen, "clearing_swap", False)))
 
     def status(self, text):
         return translate_status(text or "", self.language)
@@ -637,7 +638,7 @@ class SystemMonitorApp(App):
         for key, action, label in (("q", "quit", self.t("離開", "Quit")), ("space", "pause", self.t("暫停/恢復", "Pause/Resume")),
                                    ("slash", "search", self.t("搜尋", "Search")), ("c", "sort_cpu", self.t("CPU 排序", "Sort CPU")),
                                    ("m", "sort_memory", self.t("記憶體排序", "Sort memory")), ("l", "language", self.t("English", "繁體中文")),
-                                   ("f2", "tools", self.t("工具", "Tools")), ("h", "history", self.t("歷史", "History")),
+                                   ("f2", "tools", self.t("工具", "Tools")), ("v", "swap_details", "Swap"), ("h", "history", self.t("歷史", "History")),
                                    ("a", "alerts", self.t("警報", "Alerts")), ("s", "settings", self.t("設定", "Settings")),
                                    ("d", "inspect_process", self.t("診斷", "Details")), ("t", "tree", self.t("程序樹", "Tree")),
                                    ("w", "web", self.t("網頁", "Web")), ("question_mark", "help", self.t("快捷鍵", "Keys"))):
@@ -1537,6 +1538,27 @@ class SystemMonitorApp(App):
                 self.screen.dismiss()
             self.notify(self.t(f"已送出強制結束指令給 PID {pid}", f"Kill sent to PID {pid}"))
 
+    @on(events.Click, "#summary-memory")
+    @on(events.Click, "#quick-stats")
+    def swap_clicked(self, event):
+        if event.button != 1:
+            return
+        widget, offset = self.screen.get_widget_and_offset_at(event.screen_x, event.screen_y)
+        if widget is None or offset is None:
+            return
+        lines = widget.content.plain.splitlines()
+        if offset.y < len(lines):
+            line = lines[offset.y]
+            start = line.find("Swap ")
+            if start >= 0 and offset.x >= start:
+                event.stop()
+                self.action_swap_details()
+
+    def action_swap_details(self):
+        if self.screen is self.default_screen and (self.latest is not None or self.snapshot is not None):
+            from .screens import SwapScreen
+            self.push_screen(SwapScreen(self.language))
+
     @on(events.Click, "#filesystems")
     def filesystem_clicked(self, event):
         if event.button != 1:
@@ -1721,8 +1743,8 @@ class SystemMonitorApp(App):
 
     def action_help(self):
         text = self.t(
-            "1–6  切換頁面\n/  搜尋程序、PID、使用者或指令\nEnter  完整指令\nD  程序診斷與控制\nT  程序樹 / 清單\nH  歷史回看\nA  警報事件\nS  設定\nW  網頁與多主機\nSpace  暫停畫面（持續記錄）\nC / M  CPU / 記憶體排序\nK  強制結束選取的程序\nL  English\nEsc  返回 / 清除搜尋\nQ / Ctrl+C / 右鍵  離開",
-            "1–6  Switch page\n/  Search name, PID, user or command\nEnter  Full command\nD  Process details and controls\nT  Process tree / list\nH  History\nA  Alerts\nS  Settings\nW  Web dashboard and hosts\nSpace  Pause display (recording continues)\nC / M  Sort by CPU / memory\nK  Kill selected process\nL  繁體中文\nEsc  Back / clear search\nQ / Ctrl+C / right-click  Quit")
+            "1–6  切換頁面\n/  搜尋程序、PID、使用者或指令\nEnter  完整指令\nD  程序診斷與控制\nT  程序樹 / 清單\nV  Swap 明細\nH  歷史回看\nA  警報事件\nS  設定\nW  網頁與多主機\nSpace  暫停畫面（持續記錄）\nC / M  CPU / 記憶體排序\nK  強制結束選取的程序\nL  English\nEsc  返回 / 清除搜尋\nQ / Ctrl+C / 右鍵  離開",
+            "1–6  Switch page\n/  Search name, PID, user or command\nEnter  Full command\nD  Process details and controls\nT  Process tree / list\nV  Swap details\nH  History\nA  Alerts\nS  Settings\nW  Web dashboard and hosts\nSpace  Pause display (recording continues)\nC / M  Sort by CPU / memory\nK  Kill selected process\nL  繁體中文\nEsc  Back / clear search\nQ / Ctrl+C / right-click  Quit")
         self.push_screen(CommandScreen(self.t("快捷鍵", "Shortcuts"), text, self.language))
 
     @work(thread=True, exit_on_error=False, exclusive=True, group="web-launch")

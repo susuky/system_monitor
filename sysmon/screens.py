@@ -6,6 +6,7 @@ from copy import deepcopy
 from datetime import datetime
 import math
 import os
+import subprocess
 from threading import Event
 from pathlib import Path
 import time
@@ -21,6 +22,7 @@ from textual.widgets import Button, Checkbox, DataTable, Footer, Input, Select, 
 
 from .formatting import number, size
 from .disk_usage import DiskTree
+from . import swap as swap_ops
 from .widgets import PlainDataTable
 
 
@@ -231,6 +233,272 @@ class DiskScreen(MonitorScreen):
             self.open_path(row.path)
 
 
+class ConfirmSwapScreen(MonitorScreen):
+    AUTO_FOCUS = "#swap-cancel"
+    DEFAULT_CSS = """
+    ConfirmSwapScreen .monitor-dialog { width: 95%; max-width: 68; height: auto; padding: 1; }
+    #swap-confirm-text { height: auto; margin-bottom: 1; }
+    """
+    def __init__(self, memory, language):
+        super().__init__(language)
+        self.memory = memory
+
+    def compose(self):
+        with Vertical(classes="monitor-dialog") as dialog:
+            dialog.border_title = self.t("清除 Swap？", "Clear swap?")
+            memory = self.memory
+            yield Static(Text(
+                self.t("將 Swap 資料搬回 RAM，完成後重新啟用 Swap。", "Move swap pages back into RAM, then re-enable swap.")
+                + "\n" + self.t("Swap 已用", "Swap used") + f": {size(memory['swap']['used'])}"
+                + "   " + self.t("可用 RAM", "Available RAM") + f": {size(memory['available'])}"),
+                id="swap-confirm-text")
+            with Horizontal(classes="monitor-actions"):
+                yield Button(self.t("取消", "Cancel"), id="swap-cancel")
+                yield Button(self.t("清除", "Clear"), id="swap-confirm", variant="error")
+
+    @on(Button.Pressed)
+    def choose(self, event):
+        event.stop()
+        self.dismiss(event.button.id == "swap-confirm")
+
+
+class SwapScreen(MonitorScreen):
+    DEFAULT_CSS = """
+    #swap-summary, #swap-status { height: auto; }
+    #swap-devices { height: 4; max-height: 6; }
+    #swap-processes { height: 1fr; min-height: 3; }
+    #swap-process-label { height: 1; color: #52ded6; }
+    #swap-status { color: #a3b5c5; }
+    """
+
+    def __init__(self, language="zh-TW", *, windows=None):
+        super().__init__(language)
+        self.windows = os.name == "nt" if windows is None else windows
+        self.clearing_swap = False
+        self._tables = {}
+        self._process_rows = {}
+        self._last_device_read = 0.0
+        self._device_reading = False
+        self._bindings.key_to_bindings["r"] = [
+            Binding("r", "refresh", self.t("更新", "Refresh"), key_display="R")
+        ]
+        if not self.windows:
+            self._bindings.key_to_bindings["c"] = [
+                Binding("c", "clear_swap", self.t("清除 Swap", "Clear Swap"), key_display="C", priority=True)
+            ]
+
+    def compose(self):
+        with Vertical(classes="monitor-dialog") as dialog:
+            dialog.border_title = "Swap" if not self.windows else self.t("分頁檔", "Page files")
+            yield Static(id="swap-summary")
+            yield PlainDataTable(id="swap-devices", cursor_type="row", zebra_stripes=True)
+            yield Static(self.t("程序：私人認可記憶體", "Processes · Private commit") if self.windows
+                         else self.t("程序 Swap 排行（VmSwap）", "Processes · VmSwap"), id="swap-process-label")
+            yield PlainDataTable(id="swap-processes", cursor_type="row", zebra_stripes=True)
+            yield Static(id="swap-status")
+            yield Footer()
+
+    def on_mount(self):
+        devices = self.query_one("#swap-devices", PlainDataTable)
+        for key, label in (
+            ("name", self.t("裝置", "Device")), ("used", self.t("已用", "Used")),
+            ("total", self.t("總計", "Total")),
+            ("priority", self.t("優先序", "Priority")) if not self.windows else ("type", self.t("類型", "Type")),
+        ):
+            devices.add_column(label, key=key)
+        processes = self.query_one("#swap-processes", PlainDataTable)
+        for key, label in (("pid", "PID"), ("swap", self.t("私人認可", "Private commit") if self.windows else "Swap"),
+                           ("ram", "RAM"), ("name", self.t("程序", "Process"))):
+            processes.add_column(label, key=key)
+        processes.focus()
+        self.refresh_live()
+        self.set_interval(1, self.refresh_live)
+
+    def current_memory(self):
+        snapshot = self.app.latest or self.app.snapshot or {}
+        return snapshot.get("memory", {})
+
+    def refresh_live(self):
+        if self.app.screen is not self:
+            return
+        snapshot = self.app.latest or self.app.snapshot or {}
+        memory = snapshot.get("memory", {})
+        swap = memory.get("swap", {})
+        prefix = self.t("分頁檔", "Page files") if self.windows else "Swap"
+        def rate(value):
+            return size(value) + "/s" if value is not None else "—"
+        label_in, label_out = (self.t("換頁讀入", "Paging in"), self.t("換頁寫出", "Paging out")) if self.windows else ("Swap in", "Swap out")
+        summary = Text.assemble(
+            (f"{prefix} {size(swap.get('used'))} / {size(swap.get('total'))}  {number(swap.get('percent'), '%')}", "bold #aff5cf"),
+            f"   {self.t('可用 RAM', 'Available RAM')} {size(memory.get('available'))}\n",
+            (label_in + " ", "#52ded6"), rate(swap.get("in_rate")),
+            "   ", (label_out + " ", "#52ded6"), rate(swap.get("out_rate")))
+        widget = self.query_one("#swap-summary", Static)
+        if widget.content != summary:
+            widget.update(summary, layout=False)
+        field = "private_commit" if self.windows else "swap"
+        processes = sorted((row for row in snapshot.get("processes", []) if (row.get(field) or 0) > 0),
+                           key=lambda row: (-row[field], row["pid"]))
+        self._process_rows = {str(row["pid"]): row for row in processes}
+        self.sync_rows("swap-processes", [
+            (str(row["pid"]), (str(row["pid"]), size(row[field]), size(row.get("memory")), plain(row.get("name") or "—")))
+            for row in processes])
+        if not self.clearing_swap:
+            if self.windows:
+                if time.monotonic() - self._last_device_read >= 10:
+                    self.refresh_devices()
+            else:
+                try:
+                    self.show_devices(swap_ops.linux_swap_devices())
+                except (OSError, ValueError) as error:
+                    self.set_status(str(error))
+
+    def sync_rows(self, identifier, rows):
+        table = self.query_one("#" + identifier, PlainDataTable)
+        previous = self._tables.get(identifier, {})
+        current = dict(rows)
+        if previous == current and list(previous) == list(current):
+            return
+        selected = table.coordinate_to_cell_key(table.cursor_coordinate).row_key.value if table.row_count else None
+        with self.app.batch_update():
+            for key in previous.keys() - current.keys():
+                table.remove_row(key)
+            for key, values in rows:
+                if key not in previous:
+                    table.add_row(*(Text(value) for value in values), key=key)
+                elif previous[key] != values:
+                    for column, old, value in zip(table.columns, previous[key], values):
+                        if value != old:
+                            table.update_cell(key, column, Text(value), update_width=True)
+            if list(previous) != list(current):
+                table.order_by_row_keys(current)
+            if selected in current:
+                table.set_reactive(DataTable.cursor_coordinate, Coordinate(table.get_row_index(selected), 0))
+        self._tables[identifier] = current
+
+    def show_devices(self, rows):
+        self.sync_rows("swap-devices", [
+            (row["name"], (plain(row["name"]), size(row["used"]), size(row["total"]),
+                           row["type"] if self.windows else str(row["priority"]))) for row in rows])
+        table = self.query_one("#swap-devices", PlainDataTable)
+        table.styles.height = max(2, min(6, len(rows) + 1))
+
+    def refresh_devices(self):
+        if not self._device_reading:
+            self._device_reading = True
+            self._last_device_read = time.monotonic()
+            self.read_devices()
+
+    @work(thread=True, exclusive=True, group="swap-devices", exit_on_error=False)
+    def read_devices(self):
+        try:
+            rows = swap_ops.swap_devices()
+            error = None
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            rows = []
+            error = getattr(exc, "stderr", None) or str(exc)
+        if self.is_mounted:
+            self.app.call_from_thread(self.devices_ready, rows, error)
+
+    def devices_ready(self, rows, error):
+        self._device_reading = False
+        if error:
+            self.set_status(error)
+        else:
+            self.show_devices(rows)
+            self.set_status("")
+
+    def set_status(self, message):
+        self.query_one("#swap-status", Static).update(Text(message))
+
+    def action_refresh(self):
+        if not self.clearing_swap:
+            self.refresh_live()
+            if self.windows:
+                self.refresh_devices()
+
+    def check_action(self, action, parameters):
+        if self.clearing_swap and action in ("dismiss", "clear_swap", "refresh"):
+            return None
+        return True
+
+    def _forward_event(self, event):
+        if isinstance(event, (events.MouseDown, events.MouseUp, events.Click)) and event.button == 3:
+            if isinstance(event, events.Click) and not self.clearing_swap:
+                self.dismiss()
+            return
+        super()._forward_event(event)
+
+    @on(DataTable.RowSelected, "#swap-processes")
+    def process_selected(self, event):
+        if not self.clearing_swap:
+            row = self._process_rows.get(event.row_key.value)
+            if row:
+                self.app.show_command(row)
+
+    def action_clear_swap(self):
+        if self.windows or self.clearing_swap:
+            return
+        memory = self.current_memory()
+        used = memory.get("swap", {}).get("used")
+        if not used:
+            self.set_status(self.t("目前沒有 Swap 資料。", "No swap pages to clear."))
+            return
+        if not swap_ops.enough_memory(memory["available"], used, memory["total"]):
+            self.set_status(self.t("可用 RAM 不足，暫時無法清除 Swap。", "Not enough available RAM to clear swap."))
+            return
+        self.app.push_screen(ConfirmSwapScreen(memory, self.language), self.clear_confirmed)
+
+    def authorize_clear(self):
+        if os.geteuid() == 0:
+            return True
+        # Ask for the user's own sudo password in the real terminal, not a
+        # captured input box or a background process.
+        driver = self.app._driver
+        if driver is None or not driver.can_suspend:
+            self.set_status(self.t("請使用 sudo 啟動 Vital。", "Start Vital with sudo."))
+            return False
+        error = None
+        with self.app.suspend():
+            try:
+                result = subprocess.run(["sudo", "-v"], check=False)
+                if result.returncode != 0:
+                    error = self.t("未取得 sudo 權限。", "Sudo authentication failed.")
+            except OSError as exc:
+                error = str(exc)
+        if error:
+            self.set_status(error)
+            return False
+        return True
+
+    def clear_confirmed(self, confirmed):
+        if not confirmed or self.clearing_swap or not self.authorize_clear():
+            return
+        self.clearing_swap = True
+        self.refresh_bindings()
+        self.set_status(self.t("正在清除 Swap…", "Clearing swap…"))
+        self.clear_worker()
+
+    @work(thread=True, exclusive=True, group="swap-clear", exit_on_error=False)
+    def clear_worker(self):
+        error = None
+        remaining = None
+        try:
+            swap_ops.clear_swap(lambda message: self.app.call_from_thread(self.set_status, message))
+            import psutil
+            remaining = psutil.swap_memory().used
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            error = getattr(exc, "stderr", None) or str(exc)
+        if self.is_mounted:
+            self.app.call_from_thread(self.clear_finished, remaining, error)
+
+    def clear_finished(self, remaining, error):
+        self.clearing_swap = False
+        self.refresh_bindings()
+        self.refresh_live()
+        self.set_status(error or (self.t("清除完成 · Swap 已用 ", "Clear complete · Swap used ") + size(remaining)))
+
+
 class ToolsScreen(MonitorScreen):
     DEFAULT_CSS = """
     ToolsScreen .monitor-dialog { max-width: 48; height: auto; max-height: 95%; }
@@ -243,6 +511,7 @@ class ToolsScreen(MonitorScreen):
             dialog.border_title = self.t("工具", "Tools")
             with VerticalScroll(id="tools-list"):
                 for action, label in (
+                    ("swap_details", "V  Swap"),
                     ("history", self.t("H  歷史回看", "H  History")),
                     ("alerts", self.t("A  警報事件", "A  Alerts")),
                     ("inspect_process", self.t("D  程序診斷", "D  Process details")),

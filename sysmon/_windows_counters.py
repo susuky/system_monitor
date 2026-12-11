@@ -122,6 +122,8 @@ class WindowsCounters:
             self._query = None
             return
         self._disk = self._add(r"\PhysicalDisk(*)\% Idle Time")
+        self._page_in = self._add(r"\Memory\Pages Input/sec")
+        self._page_out = self._add(r"\Memory\Pages Output/sec")
         self._memory = self._add(r"\GPU Process Memory(*)\Dedicated Usage")
         self._power = self._add(r"\Energy Meter(*)\Power")
         self._cpu_performance = self._add(r"\Processor Information(_Total)\% Processor Performance")
@@ -148,6 +150,17 @@ class WindowsCounters:
             _package_power(_values(self._power)),
             frequency,
         )
+
+    def paging_rates(self):
+        # Includes file-backed pages as well as pagefile I/O; label accordingly.
+        result = {"in_rate": None, "out_rate": None}
+        if self._query:
+            import mmap
+            for key, counter in (("in_rate", self._page_in), ("out_rate", self._page_out)):
+                values = _values(counter)
+                if values:
+                    result[key] = max(0, values[0][1]) * mmap.PAGESIZE
+        return result
 
     def close(self):
         if self._query:

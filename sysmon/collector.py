@@ -198,6 +198,7 @@ class Collector:
         self._boot_time = psutil.boot_time()
         self._process_network = ProcessNetwork()
         self._previous_cpu = None
+        self._previous_swap = None
         self._previous_cores = {}
         self._previous_processes: dict[tuple, tuple[float, float]] = {}
         self._previous_disk: dict = {}
@@ -385,6 +386,23 @@ class Collector:
             if not psutil.WINDOWS:
                 raise
             swap = None
+        counters = {key: getattr(swap, key, None) for key in ("total", "used", "free", "percent")}
+        rates = {"in_rate": None, "out_rate": None}
+        if psutil.WINDOWS:
+            if self._windows_counters is not None:
+                rates = self._windows_counters.paging_rates()
+        elif swap is not None:
+            # psutil reports bytes at 4 KiB per page, even on 64 KiB kernels.
+            now = time.monotonic()
+            page_factor = os.sysconf("SC_PAGE_SIZE") / 4096
+            sample = now, swap.sin * page_factor, swap.sout * page_factor
+            previous = self._previous_swap
+            if previous is not None and now > previous[0]:
+                for index, key in enumerate(("in_rate", "out_rate"), 1):
+                    if sample[index] >= previous[index]:
+                        rates[key] = (sample[index] - previous[index]) / (now - previous[0])
+            self._previous_swap = sample
+        counters.update(rates)
         return {
             "total": memory.total, "available": memory.available,
             "used": memory.total - memory.available, "free": memory.free,
@@ -392,7 +410,7 @@ class Collector:
             "cached": getattr(memory, "cached", None), "buffers": getattr(memory, "buffers", None),
             "shared": getattr(memory, "shared", None), "percent": memory.percent,
             "speeds_mts": self._memory_speeds,
-            "swap": {key: getattr(swap, key, None) for key in ("total", "used", "free", "percent")},
+            "swap": counters,
         }
 
     def _processes(self) -> list[dict]:
@@ -406,7 +424,7 @@ class Collector:
                     continue
                 pid = int(entry.name)
                 row = {"pid": pid, "name": "", "user": "", "status": "",
-                       "cpu": None, "memory": None, "threads": None, "command": "", "create_time": None, "ppid": None}
+                       "cpu": None, "memory": None, "swap": None, "threads": None, "command": "", "create_time": None, "ppid": None}
                 try:
                     # A proc directory FD stays bound to this process even if
                     # its PID is reused while reading the remaining files.
@@ -460,6 +478,10 @@ class Collector:
                     if start >= 0:
                         end = status.find(b"\n", start + 1)
                         row["memory"] = int(status[start + 7:end].split(None, 1)[0]) * 1024
+                    start = status.find(b"\nVmSwap:")
+                    if start >= 0:
+                        end = status.find(b"\n", start + 1)
+                        row["swap"] = int(status[start + 8:end].split(None, 1)[0]) * 1024
                 if cmdline:
                     arguments = os.fsdecode(cmdline)
                     separator = "\0" if arguments.endswith("\0") else " "
