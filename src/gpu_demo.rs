@@ -12,6 +12,7 @@ pub fn sample_gpus(count: usize, sample_time: f64) -> Vec<Value> {
         let total = totals_gib[index % 4] * 1024_u64.pow(3);
         let fraction = 0.5 + 0.4 * (sample_time / 13.0 + index as f64 * 0.9).sin();
         let memory_used = (total as f64 * fraction) as u64;
+        let memory_percent = ((memory_used as f64 / total as f64) * 1000.0).round() / 10.0;
         let frequency_mhz = (450.0 + 18.0 * utilization).round() as u64;
         let memory_frequency_mhz = (405.0 + 60.0 * utilization).round() as u64;
         let temperature = ((35.0 + utilization * 0.4) * 10.0).round() / 10.0;
@@ -24,13 +25,19 @@ pub fn sample_gpus(count: usize, sample_time: f64) -> Vec<Value> {
             "simulated": true,
             "utilization": utilization,
             "memory_used": memory_used,
+            "memory_total": total,
+            "memory_percent": memory_percent,
             "frequency_mhz": frequency_mhz,
             "memory_frequency_mhz": memory_frequency_mhz,
-            "memory_total": total,
+            "clock_graphics": frequency_mhz,
+            "clock_memory": memory_frequency_mhz,
             "temperature": temperature,
             "power_watts": power_watts,
-            "power_limit_watts": 250,
+            "power_limit_watts": 250.0,
+            "power": power_watts,
+            "power_limit": 250.0,
             "fan_percent": fan_percent,
+            "fan": fan_percent,
             "processes": [],
             "processes_supported": false,
         }));
@@ -44,10 +51,13 @@ mod tests {
 
     #[test]
     fn test_sample_gpus() {
-        let gpus = sample_gpus(2, 10.0);
-        assert_eq!(gpus.len(), 2);
+        let gpus = sample_gpus(4, 10.0);
+        assert_eq!(gpus.len(), 4);
         assert_eq!(gpus[0]["name"], "Simulated GPU 0");
         assert_eq!(gpus[0]["simulated"], true);
         assert_eq!(gpus[1]["memory_total"], 16 * 1024_u64.pow(3));
+        assert!(gpus[3]["memory_percent"].as_f64().unwrap() > 0.0);
+        assert!(gpus[3]["clock_graphics"].as_u64().unwrap() > 0);
+        assert!(gpus[3]["power"].as_f64().unwrap() > 0.0);
     }
 }

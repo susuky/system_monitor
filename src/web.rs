@@ -275,9 +275,9 @@ impl MonitorController {
     pub fn snapshot_for(&self, host_id: Option<&str>) -> (String, Option<Value>) {
         let resolved = self.resolve_host(host_id);
         let local_id = self.inner.lock().unwrap().local_host_id.clone();
-        if resolved == local_id {
+        if resolved == local_id || resolved == "local" {
             let snap = self.inner.lock().unwrap().local_snapshot.clone();
-            (resolved, snap)
+            (local_id, snap)
         } else {
             let snap = self.fleet.states().into_iter()
                 .find(|h| h.get("id").and_then(|v| v.as_str()) == Some(resolved.as_str()))

@@ -387,7 +387,7 @@ fn draw_top_bar(f: &mut Frame, app: &mut TuiApp, area: Rect) {
     let zh = app.is_zh();
     let alert_count = app.active_events.len();
     let show_alert = alert_count > 0;
-    let tools_w = 9u16;
+    let tools_w = 4u16;
     let alert_w = if show_alert { 4u16 } else { 0u16 };
     let line_w = area.width.saturating_sub(tools_w + alert_w);
 
@@ -801,7 +801,9 @@ fn draw_summary_cards(f: &mut Frame, app: &mut TuiApp, area: Rect) {
             ]
         };
         if let Some(procs) = net["processes"].as_array() {
-            for p in procs.iter().take(2) {
+            let base_y = pad_inner.y + lines.len() as u16;
+            let max_rows = (pad_inner.height as usize).saturating_sub(lines.len()).min(2);
+            for (pi, p) in procs.iter().take(max_rows).enumerate() {
                 let name = clean_str(p["name"].as_str().unwrap_or(""));
                 let rate = p["recv_bps"].as_f64().unwrap_or(0.0) + p["send_bps"].as_f64().unwrap_or(0.0);
                 lines.push(aligned_line(
@@ -812,6 +814,10 @@ fn draw_summary_cards(f: &mut Frame, app: &mut TuiApp, area: Rect) {
                     vec![Span::styled(format!("{}/s", format_size(rate)), Style::default().fg(TEXT))],
                     pad_inner.width as usize,
                 ));
+                let ry = base_y + pi as u16;
+                if ry < pad_inner.y + pad_inner.height {
+                    app.hits.net_proc_rows.push((Rect::new(pad_inner.x, ry, pad_inner.width, 1), pi));
+                }
             }
         }
         f.render_widget(blk, cols[3]);
@@ -1119,20 +1125,24 @@ fn draw_overview_gpu(f: &mut Frame, app: &mut TuiApp, area: Rect, zh: bool) {
         lines.push(Line::from(vec![
             Span::styled(
                 pad_right_w(&fmt_num(g["temperature"].as_f64(), "°C", 0), cw),
-                Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+                Style::default().fg(TEXT).bg(SURFACE).add_modifier(Modifier::BOLD),
             ),
             Span::raw("  "),
             Span::styled(
                 pad_right_w(&fmt_num(g["power"].as_f64(), " W", 0), cw),
-                Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+                Style::default().fg(TEXT).bg(SURFACE).add_modifier(Modifier::BOLD),
             ),
             Span::raw("  "),
             Span::styled(
                 pad_right_w(&fmt_num(g["fan"].as_f64(), "%", 0), cw),
-                Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+                Style::default().fg(TEXT).bg(SURFACE).add_modifier(Modifier::BOLD),
             ),
         ]));
 
+        if devs.len() > 1 {
+            lines.push(Line::from(""));
+            continue;
+        }
         if devs.len() == 1 {
             lines.push(Line::from(Span::styled("─".repeat(w), Style::default().fg(DIVIDER))));
             let procs = g["processes"].as_array().cloned().unwrap_or_default();
@@ -1142,20 +1152,34 @@ fn draw_overview_gpu(f: &mut Frame, app: &mut TuiApp, area: Rect, zh: bool) {
                     Style::default().fg(MUTED),
                 )));
             } else {
-                let nw = w.saturating_sub(28).max(4);
-                lines.push(Line::from(Span::styled(
-                    format!(
-                        "{} {} {} {} {}",
-                        pad_right_w("PID", 7),
-                        pad_right_w(t(zh, "程序", "Process"), nw),
-                        pad_left_w("GPU%", 4),
-                        pad_left_w("CPU%", 5),
-                        pad_left_w(t(zh, "顯存", "VRAM"), 8),
-                    ),
-                    Style::default().fg(MUTED),
-                )));
+                let show_name = w >= 41;
+                let nw = if show_name { w.saturating_sub(33).max(6) } else { 0 };
+                let hdr_style = Style::default().fg(MUTED).add_modifier(Modifier::UNDERLINED);
+                if show_name {
+                    lines.push(Line::from(vec![
+                        Span::styled(pad_right_w("PID", 7), hdr_style),
+                        Span::raw("  "),
+                        Span::styled(pad_right_w(t(zh, "程序", "Process"), nw), hdr_style),
+                        Span::raw("  "),
+                        Span::styled(pad_left_w("GPU%", 5), hdr_style),
+                        Span::raw("  "),
+                        Span::styled(pad_left_w("CPU%", 6), hdr_style),
+                        Span::raw("  "),
+                        Span::styled(pad_left_w(t(zh, "顯存", "VRAM"), 9), hdr_style),
+                    ]));
+                } else {
+                    lines.push(Line::from(vec![
+                        Span::styled(pad_right_w("PID", 7), hdr_style),
+                        Span::raw("  "),
+                        Span::styled(pad_left_w("GPU%", 4), hdr_style),
+                        Span::raw("  "),
+                        Span::styled(pad_left_w("CPU%", 6), hdr_style),
+                        Span::raw("  "),
+                        Span::styled(pad_left_w(t(zh, "顯存", "VRAM"), w.saturating_sub(23).max(8)), hdr_style),
+                    ]));
+                }
                 let base_y = pad.y + lines.len() as u16;
-                for (pi, p) in procs.iter().take(6).enumerate() {
+                for (pi, p) in procs.iter().take(8).enumerate() {
                     let pid = p["pid"].as_u64().unwrap_or(0).to_string();
                     let pname = clean_str(p["name"].as_str().unwrap_or(""));
                     let gpct = fmt_num(
@@ -1165,20 +1189,31 @@ fn draw_overview_gpu(f: &mut Frame, app: &mut TuiApp, area: Rect, zh: bool) {
                     );
                     let cpct = fmt_num(p["cpu_percent"].as_f64(), "", 1);
                     let vram = fmt_opt_size(p["memory"].as_u64());
-                    let is_sel = app.gpu_proc_selected == pi && app.last_click_proc == Some(100000 + pi);
-                    let row_bg = if is_sel { CURSOR_BG } else { BG };
-                    let row_fg = if is_sel { CURSOR_FG } else { TEXT };
-                    lines.push(Line::from(vec![
-                        Span::styled(pad_right_w(&pid, 7), Style::default().fg(row_fg).bg(row_bg)),
-                        Span::styled(" ", Style::default().bg(row_bg)),
-                        Span::styled(pad_right_w(&pname, nw), Style::default().fg(row_fg).bg(row_bg)),
-                        Span::styled(" ", Style::default().bg(row_bg)),
-                        Span::styled(pad_left_w(&gpct, 4), Style::default().fg(AMBER).bg(row_bg)),
-                        Span::styled(" ", Style::default().bg(row_bg)),
-                        Span::styled(pad_left_w(&cpct, 5), Style::default().fg(CYAN).bg(row_bg)),
-                        Span::styled(" ", Style::default().bg(row_bg)),
-                        Span::styled(pad_left_w(&vram, 8), Style::default().fg(row_fg).bg(row_bg)),
-                    ]));
+                    let link_st = Style::default().fg(TEXT).add_modifier(Modifier::UNDERLINED);
+                    if show_name {
+                        lines.push(Line::from(vec![
+                            Span::styled(pad_right_w(&pid, 7), link_st),
+                            Span::raw("  "),
+                            Span::styled(pad_right_w(&pname, nw), link_st),
+                            Span::raw("  "),
+                            Span::styled(pad_left_w(&gpct, 5), Style::default().fg(AMBER)),
+                            Span::raw("  "),
+                            Span::styled(pad_left_w(&cpct, 6), Style::default().fg(CYAN)),
+                            Span::raw("  "),
+                            Span::styled(pad_left_w(&vram, 9), Style::default().fg(TEXT)),
+                        ]));
+                    } else {
+                        let vw = w.saturating_sub(23).max(8);
+                        lines.push(Line::from(vec![
+                            Span::styled(pad_right_w(&pid, 7), link_st),
+                            Span::raw("  "),
+                            Span::styled(pad_left_w(&gpct, 4), Style::default().fg(AMBER)),
+                            Span::raw("  "),
+                            Span::styled(pad_left_w(&cpct, 6), Style::default().fg(CYAN)),
+                            Span::raw("  "),
+                            Span::styled(pad_left_w(&vram, vw), Style::default().fg(TEXT)),
+                        ]));
+                    }
                     let ry = base_y + pi as u16;
                     if ry < pad.y + pad.height {
                         app.hits.gpu_proc_rows.push((Rect::new(pad.x, ry, pad.width, 1), pi));
@@ -1348,14 +1383,17 @@ fn render_process_table(
                 app.hits.proc_rows.push((Rect::new(area.x, row_y, area.width, 1), idx));
             }
 
-            let bg = if idx == sel {
-                CURSOR_BG
+            let (bg, fg, is_sel) = if idx == sel {
+                (CURSOR_BG, CURSOR_FG, true)
             } else if idx % 2 == 1 {
-                ODD_ROW
+                (ODD_ROW, TEXT, false)
             } else {
-                BG
+                (BG, TEXT, false)
             };
-            let fg = if idx == sel { CURSOR_FG } else { TEXT };
+            let mut st = Style::default().bg(bg).fg(fg);
+            if is_sel {
+                st = st.add_modifier(Modifier::BOLD);
+            }
             Row::new(vec![
                 Cell::from(pid),
                 Cell::from(user),
@@ -1364,7 +1402,7 @@ fn render_process_table(
                 Cell::from(state),
                 Cell::from(cmd),
             ])
-            .style(Style::default().bg(bg).fg(fg))
+            .style(st)
         })
         .collect();
 
@@ -1492,30 +1530,45 @@ fn draw_overview_disks(f: &mut Frame, app: &mut TuiApp, area: Rect, zh: bool) {
     };
 
     let disks = snap["disks"].as_array().cloned().unwrap_or_default();
-    let show_free = w >= 26;
-    let free_w = if show_free { 10usize } else { 0 };
-    let pct_w = 7usize;
+    let cap_w = 10usize;
+    let pct_w = 6usize;
     let gap = 2usize;
-    let mount_w = if show_free {
-        w.saturating_sub(free_w + pct_w + gap * 2).max(6)
+    let col_w = cap_w + gap;
+    let avail = w.saturating_sub(pct_w + gap);
+    // Exact Python sysmon/app.py draw_filesystems column breakpoints
+    let mode: usize = if avail >= 10 + 3 * col_w {
+        3 // Used, Free, Total
+    } else if avail >= 6 + col_w {
+        1 // Free only
     } else {
-        w.saturating_sub(pct_w + gap).max(6)
+        0 // Mount + Usage only
     };
+    let mount_w = if mode == 3 {
+        avail.saturating_sub(3 * col_w).clamp(6, 16)
+    } else {
+        avail.saturating_sub(mode * col_w).max(6)
+    };
+    let bar_w = avail.saturating_sub(mount_w + mode * col_w + 1);
+    let hdr_style = Style::default().fg(MUTED).add_modifier(Modifier::UNDERLINED);
 
     let mut hdr = vec![Span::styled(
         pad_right_w(t(zh, "掛載點", "Mount"), mount_w),
-        Style::default().fg(MUTED),
+        hdr_style,
     )];
-    if show_free {
+    if mode == 3 {
         hdr.push(Span::raw("  "));
-        hdr.push(Span::styled(
-            pad_left_w(t(zh, "剩餘", "Free"), free_w),
-            Style::default().fg(MUTED),
-        ));
+        hdr.push(Span::styled(pad_left_w(t(zh, "已用", "Used"), cap_w), hdr_style));
+        hdr.push(Span::raw("  "));
+        hdr.push(Span::styled(pad_left_w(t(zh, "剩餘", "Free"), cap_w), hdr_style));
+        hdr.push(Span::raw("  "));
+        hdr.push(Span::styled(pad_left_w(t(zh, "總計", "Total"), cap_w), hdr_style));
+    } else if mode == 1 {
+        hdr.push(Span::raw("  "));
+        hdr.push(Span::styled(pad_left_w(t(zh, "剩餘", "Free"), cap_w), hdr_style));
     }
     lines.push(aligned_line(
         hdr,
-        vec![Span::styled(pad_left_w(t(zh, "使用率", "Usage"), pct_w), Style::default().fg(MUTED))],
+        vec![Span::styled(pad_left_w(t(zh, "使用率", "Usage"), pct_w), hdr_style)],
         w,
     ));
 
@@ -1527,17 +1580,26 @@ fn draw_overview_disks(f: &mut Frame, app: &mut TuiApp, area: Rect, zh: bool) {
             .unwrap_or("/");
         let pct = d["percent"].as_f64();
         let mut left = vec![Span::styled(pad_right_w(mount, mount_w), Style::default().fg(TEXT))];
-        if show_free {
+        if mode == 3 {
             left.push(Span::raw("  "));
-            left.push(Span::styled(
-                pad_left_w(&fmt_opt_size(d["free"].as_u64()), free_w),
-                Style::default().fg(TEXT),
-            ));
+            left.push(Span::styled(pad_left_w(&fmt_opt_size(d["used"].as_u64()), cap_w), Style::default().fg(TEXT)));
+            left.push(Span::raw("  "));
+            left.push(Span::styled(pad_left_w(&fmt_opt_size(d["free"].as_u64()), cap_w), Style::default().fg(TEXT)));
+            left.push(Span::raw("  "));
+            left.push(Span::styled(pad_left_w(&fmt_opt_size(d["total"].as_u64()), cap_w), Style::default().fg(TEXT)));
+        } else if mode == 1 {
+            left.push(Span::raw("  "));
+            left.push(Span::styled(pad_left_w(&fmt_opt_size(d["free"].as_u64()), cap_w), Style::default().fg(TEXT)));
         }
-        let right = vec![Span::styled(
+        let mut right = Vec::new();
+        if bar_w >= 4 {
+            right.extend(meter_spans(pct, bar_w.min(12), MINT));
+            right.push(Span::raw(" "));
+        }
+        right.push(Span::styled(
             pad_left_w(&fmt_num(pct, "%", 1), pct_w),
             Style::default().fg(MINT),
-        )];
+        ));
         lines.push(aligned_line(left, right, w));
 
         let ry = base_y + i as u16;
@@ -1834,14 +1896,32 @@ fn draw_gpu_page(f: &mut Frame, app: &mut TuiApp, area: Rect) {
     }
 
     let gp_rows = app.gpu_process_rows();
-    let stats_h = (inner.height / 2).max(8);
+    let procs_supported = app
+        .snapshot
+        .as_ref()
+        .and_then(|s| s["gpu"]["devices"].as_array())
+        .map(|devs| devs.iter().any(|g| g["processes_supported"].as_bool().unwrap_or(true)))
+        .unwrap_or(true);
+    let stats_h = if procs_supported {
+        (inner.height / 2).max(8)
+    } else {
+        inner.height
+    };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(stats_h),
-            Constraint::Min(4),
-            Constraint::Length(4),
-        ])
+        .constraints(if procs_supported {
+            vec![
+                Constraint::Length(stats_h),
+                Constraint::Min(4),
+                Constraint::Length(4),
+            ]
+        } else {
+            vec![
+                Constraint::Min(4),
+                Constraint::Length(0),
+                Constraint::Length(0),
+            ]
+        })
         .split(inner);
 
     let pad_top = Rect::new(chunks[0].x + 1, chunks[0].y, chunks[0].width.saturating_sub(2), chunks[0].height);
@@ -1908,6 +1988,10 @@ fn draw_gpu_page(f: &mut Frame, app: &mut TuiApp, area: Rect) {
         f.render_widget(Paragraph::new(lines).style(Style::default().bg(BG)), pad_top);
     }
 
+    if !procs_supported {
+        return;
+    }
+
     // GPU processes table
     let header = Row::new(vec![
         "PID",
@@ -1917,6 +2001,7 @@ fn draw_gpu_page(f: &mut Frame, app: &mut TuiApp, area: Rect) {
         "GPU%",
         t(zh, "顯存", "GPU memory"),
         "CPU%",
+        t(zh, "主記憶體", "Host memory"),
         t(zh, "指令", "Command"),
     ])
     .style(Style::default().bg(SURFACE).fg(MUTED).add_modifier(Modifier::BOLD));
@@ -1959,7 +2044,8 @@ fn draw_gpu_page(f: &mut Frame, app: &mut TuiApp, area: Rect) {
                 kind.to_string(),
                 fmt_num(p["gpu_utilization"].as_f64(), "", 0),
                 fmt_opt_size(p["memory"].as_u64()),
-                fmt_num(p["cpu"].as_f64(), "", 1),
+                fmt_num(p["cpu"].as_f64().or_else(|| p["cpu_percent"].as_f64()), "", 1),
+                fmt_opt_size(p["host_memory"].as_u64()),
                 cmd,
             ])
             .style(Style::default().bg(bg).fg(fg))
@@ -1976,6 +2062,7 @@ fn draw_gpu_page(f: &mut Frame, app: &mut TuiApp, area: Rect) {
             Constraint::Length(6),
             Constraint::Length(12),
             Constraint::Length(7),
+            Constraint::Length(11),
             Constraint::Min(10),
         ],
     )

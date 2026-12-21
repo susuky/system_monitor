@@ -3,7 +3,7 @@
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Row, Table, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Cell, Clear, Paragraph, Row, Table, Wrap};
 use ratatui::Frame;
 
 use crate::formatting::{number, size};
@@ -668,19 +668,31 @@ pub fn draw_modal(f: &mut Frame, app: &mut TuiApp, area: Rect) {
                 chunks[0],
             );
 
-            if d.scanning {
+            let disk_total: u64 = app
+                .snapshot
+                .as_ref()
+                .and_then(|s| s["disks"].as_array())
+                .and_then(|arr| {
+                    let root_s = d.root.to_string_lossy();
+                    arr.iter()
+                        .find(|x| x["mountpoint"].as_str() == Some(root_s.as_ref()))
+                        .and_then(|x| x["total"].as_u64())
+                })
+                .unwrap_or(0);
+
+            if d.entries.is_empty() && d.scanning {
                 f.render_widget(
-                    Paragraph::new(t(zh, "正在掃描目錄空間…", "Scanning directory sizes…"))
+                    Paragraph::new(t(zh, "掃描中…", "Scanning…"))
                         .style(Style::default().fg(AMBER)),
                     chunks[1],
                 );
-            } else if let Some(ref e) = d.error {
+            } else if d.entries.is_empty() && d.error.is_some() {
                 f.render_widget(
-                    Paragraph::new(format!("Error: {e}")).style(Style::default().fg(RED)),
+                    Paragraph::new(format!("Error: {}", d.error.as_deref().unwrap_or("")))
+                        .style(Style::default().fg(RED)),
                     chunks[1],
                 );
             } else {
-                let total_bytes: u64 = d.entries.iter().map(|e| e.size.unwrap_or(0)).sum::<u64>().max(1);
                 let max_vis = chunks[1].height.saturating_sub(1) as usize;
                 let scroll = if d.selected >= max_vis && max_vis > 0 {
                     d.selected + 1 - max_vis
@@ -694,14 +706,39 @@ pub fn draw_modal(f: &mut Frame, app: &mut TuiApp, area: Rect) {
                     .skip(scroll)
                     .take(max_vis)
                     .map(|(idx, e)| {
-                        let kind = if e.directory { "📁 " } else { "   " };
-                        let sz = e.size.unwrap_or(0); let pct = (sz as f64 / total_bytes as f64) * 100.0;
+                        let name = e
+                            .path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| e.path.display().to_string());
+                        let prefix = if e.directory { "▸ " } else { "  " };
+                        let amount = match e.size {
+                            Some(sz) => {
+                                let ge = if e.errors > 0 { "≥ " } else { "" };
+                                format!("{ge}{}", format_size(sz as f64))
+                            }
+                            None => "—".to_string(),
+                        };
+                        let pct_str = match (e.size, disk_total) {
+                            (Some(sz), tot) if tot > 0 => {
+                                format!("{:5.1}%", (sz as f64 / tot as f64) * 100.0)
+                            }
+                            _ => "—".to_string(),
+                        };
                         let st = if idx == d.selected {
                             Style::default().bg(CURSOR_BG).fg(CURSOR_FG)
                         } else if idx % 2 == 1 {
                             Style::default().bg(ODD_ROW).fg(TEXT)
                         } else {
                             Style::default().bg(BG).fg(TEXT)
+                        };
+                        let name_style = if idx == d.selected {
+                            st
+                        } else if e.directory {
+                            st.fg(CYAN)
+                        } else {
+                            st
                         };
                         let y = chunks[1].y + 1 + (idx - scroll) as u16;
                         if y < chunks[1].y + chunks[1].height {
@@ -710,9 +747,9 @@ pub fn draw_modal(f: &mut Frame, app: &mut TuiApp, area: Rect) {
                                 .push((Rect::new(chunks[1].x, y, chunks[1].width, 1), idx));
                         }
                         Row::new(vec![
-                            format!("{kind}{}", e.path.file_name().and_then(|n| n.to_str()).unwrap_or_default()),
-                            format_size(sz as f64),
-                            format!("{pct:5.1}%"),
+                            Cell::from(Span::styled(format!("{prefix}{name}"), name_style)),
+                            Cell::from(amount),
+                            Cell::from(pct_str),
                         ])
                         .style(st)
                     })
@@ -741,13 +778,22 @@ pub fn draw_modal(f: &mut Frame, app: &mut TuiApp, area: Rect) {
                 f.render_widget(tbl, chunks[1]);
             }
 
+            let err_sum: usize = d.entries.iter().map(|e| e.errors).sum();
+            let mut status_txt = format!("{} {}", d.entries.len(), t(zh, "個項目", "items"));
+            if err_sum > 0 {
+                status_txt.push_str(&format!(
+                    " · {} {}",
+                    err_sum,
+                    t(zh, "個項目無法讀取", "unreadable")
+                ));
+            }
+            if let Some(ref e) = d.error {
+                status_txt.push_str(&format!(" · {e}"));
+            } else if d.scanning {
+                status_txt.push_str(t(zh, " · 掃描中…", " · Scanning…"));
+            }
             f.render_widget(
-                Paragraph::new(format!(
-                    "{} {}",
-                    d.entries.len(),
-                    t(zh, "個項目", "items")
-                ))
-                .style(Style::default().fg(MUTED)),
+                Paragraph::new(status_txt).style(Style::default().fg(MUTED)),
                 chunks[2],
             );
             render_modal_footer(

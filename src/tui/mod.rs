@@ -30,8 +30,20 @@ use crate::web::MonitorController;
 struct TerminalGuard;
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
+        let _ = execute!(io::stdout(), DisableMouseCapture, LeaveAlternateScreen);
+        let _ = io::Write::flush(&mut io::stdout());
+        // Drain any in-flight mouse/key escape sequences while still in raw mode
+        // so trailing SGR sequences (e.g. `2;col;rowm`) never leak into the shell.
+        let deadline = Instant::now() + Duration::from_millis(50);
+        while Instant::now() < deadline {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if event::poll(rem.min(Duration::from_millis(10))).unwrap_or(false) {
+                let _ = event::read();
+            } else {
+                break;
+            }
+        }
         let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen, DisableMouseCapture);
     }
 }
 
@@ -103,15 +115,30 @@ fn handle_mouse(app: &mut TuiApp, mouse: MouseEvent) {
     let col = mouse.column;
     let row = mouse.row;
 
-    // Right-click on main screen quits (matches Python: "Q / Ctrl+C / 右鍵 離開"),
-    // right-click inside modal dismisses modal.
-    if let MouseEventKind::Down(MouseButton::Right) = mouse.kind {
-        if !matches!(app.modal, Modal::None) {
-            close_modal(app);
-        } else if !app.swap_clear_running {
-            app.should_quit = true;
+    // Right-click on main screen quits on release (matches Python events.Click),
+    // right-click inside modal dismisses modal. Consume Down/Drag so the release
+    // SGR escape sequence (`2;col;rowm`) never leaks to the parent shell on exit.
+    match mouse.kind {
+        MouseEventKind::Down(MouseButton::Right) | MouseEventKind::Drag(MouseButton::Right) => {
+            return;
         }
-        return;
+        MouseEventKind::Up(MouseButton::Right) => {
+            if let Modal::DiskUsage(ref d) = app.modal.clone() {
+                if d.current != d.root {
+                    if let Some(parent) = d.current.parent() {
+                        app.disk_modal_navigate(parent.to_path_buf(), false);
+                        return;
+                    }
+                }
+                close_modal(app);
+            } else if !matches!(app.modal, Modal::None) {
+                close_modal(app);
+            } else if !app.swap_clear_running {
+                app.should_quit = true;
+            }
+            return;
+        }
+        _ => {}
     }
 
     // Modal mouse interactions (ALL 10 modals: footer buttons, dialog buttons, table rows, CommandScreen drag-select)
@@ -297,7 +324,7 @@ fn handle_mouse(app: &mut TuiApp, mouse: MouseEvent) {
             let gp_rows = app.hits.gpu_proc_rows.clone();
             for (r, idx) in gp_rows {
                 if hit(r, col, row) {
-                    if app.last_click_proc == Some(100000 + idx) && app.gpu_proc_selected == idx {
+                    if app.page == Page::Overview || (app.last_click_proc == Some(100000 + idx) && app.gpu_proc_selected == idx) {
                         let rows = app.gpu_process_rows();
                         if let Some((gname, p)) = rows.get(idx) {
                             app.open_command_modal(p, Some(gname.clone()), true);
@@ -321,7 +348,7 @@ fn handle_mouse(app: &mut TuiApp, mouse: MouseEvent) {
                         .and_then(|s| s["network"]["processes"].as_array())
                         .and_then(|arr| arr.get(idx))
                         .cloned();
-                    if app.last_click_proc == Some(200000 + idx) {
+                    if app.page == Page::Overview || app.last_click_proc == Some(200000 + idx) {
                         if let Some(p) = net_p {
                             app.open_command_modal(&p, None, false);
                         }
@@ -697,20 +724,19 @@ fn handle_modal_key(app: &mut TuiApp, key: KeyEvent) {
             KeyCode::Enter => {
                 if let Some(entry) = d.entries.get(d.selected) {
                     if entry.directory {
-                        app.disk_modal_navigate(PathBuf::from(&entry.path));
+                        app.disk_modal_navigate(PathBuf::from(&entry.path), false);
                     }
                 }
             }
             KeyCode::Backspace => {
                 if d.current != d.root {
                     if let Some(parent) = d.current.parent() {
-                        app.disk_modal_navigate(parent.to_path_buf());
+                        app.disk_modal_navigate(parent.to_path_buf(), false);
                     }
                 }
             }
             KeyCode::Char('r') => {
-                let cur = d.current.clone();
-                app.disk_modal_navigate(cur);
+                app.disk_modal_rescan();
             }
             _ => {}
         },
@@ -962,22 +988,19 @@ fn handle_modal_button(app: &mut TuiApp, action_id: &'static str) {
             if let Modal::DiskUsage(ref d) = app.modal.clone() {
                 if d.current != d.root {
                     if let Some(parent) = d.current.parent() {
-                        app.disk_modal_navigate(parent.to_path_buf());
+                        app.disk_modal_navigate(parent.to_path_buf(), false);
                     }
                 }
             }
         }
         "disk_rescan" => {
-            if let Modal::DiskUsage(ref d) = app.modal.clone() {
-                let cur = d.current.clone();
-                app.disk_modal_navigate(cur);
-            }
+            app.disk_modal_rescan();
         }
         "disk_open" => {
             if let Modal::DiskUsage(ref d) = app.modal.clone() {
                 if let Some(entry) = d.entries.get(d.selected) {
                     if entry.directory {
-                        app.disk_modal_navigate(PathBuf::from(&entry.path));
+                        app.disk_modal_navigate(PathBuf::from(&entry.path), false);
                     }
                 }
             }
@@ -1042,7 +1065,7 @@ fn handle_modal_row_click(app: &mut TuiApp, idx: usize) {
             if is_double {
                 if let Some(entry) = d.entries.get(idx).cloned() {
                     if entry.directory {
-                        app.disk_modal_navigate(PathBuf::from(&entry.path));
+                        app.disk_modal_navigate(PathBuf::from(&entry.path), false);
                     }
                 }
             }
@@ -1090,8 +1113,8 @@ fn authorize_sudo_swap_clear(
         if is_root {
             return true;
         }
+        let _ = execute!(terminal.backend_mut(), DisableMouseCapture, LeaveAlternateScreen);
         let _ = disable_raw_mode();
-        let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen, DisableMouseCapture);
         let _ = terminal.show_cursor();
         let status = std::process::Command::new("sudo").arg("-v").status();
         let _ = enable_raw_mode();

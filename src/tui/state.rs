@@ -9,7 +9,7 @@ use std::thread;
 use ratatui::layout::Rect;
 use serde_json::{json, Value};
 
-use crate::disk_usage::{DiskEntry, DiskTree};
+use crate::disk_usage::{sort_disk_entries, DiskEntry, DiskTree};
 use crate::processes::{control_process, inspect_process, process_tree};
 use crate::settings::{save_settings, Settings};
 use crate::swap::{clear_swap, enough_memory, swap_devices, SwapDevice};
@@ -86,16 +86,29 @@ pub struct HitRegions {
     pub footer_buttons: Vec<(Rect, &'static str)>,
 }
 
+#[derive(Debug, Default)]
+pub struct DiskScanProgress {
+    pub entries: Vec<DiskEntry>,
+    pub done: bool,
+    pub error: Option<String>,
+    pub tree: Option<Arc<DiskTree>>,
+    pub version: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct DiskModalState {
     pub root: PathBuf,
     pub current: PathBuf,
+    pub mountpoints: Vec<String>,
     pub entries: Vec<DiskEntry>,
     pub selected: usize,
     pub scanning: bool,
     pub error: Option<String>,
     pub cancel: Arc<AtomicBool>,
-    pub result: Arc<Mutex<Option<Result<Vec<DiskEntry>, String>>>>,
+    pub progress: Arc<Mutex<DiskScanProgress>>,
+    pub applied_version: u64,
+    pub cache: HashMap<PathBuf, Vec<DiskEntry>>,
+    pub trees: Vec<Arc<DiskTree>>,
 }
 
 #[derive(Debug, Clone)]
@@ -303,18 +316,44 @@ impl TuiApp {
                 }
             }
         }
-        // Check async disk usage scan completion
+        // Poll incremental streaming disk usage scan (preview + live batch updates + completion)
         if let Modal::DiskUsage(ref mut d) = self.modal {
             if d.scanning {
-                if let Some(res) = d.result.lock().unwrap().take() {
-                    d.scanning = false;
-                    match res {
-                        Ok(entries) => {
-                            d.entries = entries;
-                            d.selected = 0;
-                            d.error = None;
+                let update = {
+                    let mut guard = d.progress.lock().unwrap();
+                    if guard.version != d.applied_version {
+                        let v = guard.version;
+                        let entries = guard.entries.clone();
+                        let done = guard.done;
+                        let error = guard.error.clone();
+                        let tree = guard.tree.take();
+                        Some((v, entries, done, error, tree))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((v, entries, done, error, tree)) = update {
+                    let prev_path = d.entries.get(d.selected).map(|e| e.path.clone());
+                    d.applied_version = v;
+                    d.entries = entries;
+                    if let Some(pp) = prev_path {
+                        if let Some(pos) = d.entries.iter().position(|e| e.path == pp) {
+                            d.selected = pos;
+                        } else {
+                            d.selected = d.selected.min(d.entries.len().saturating_sub(1));
                         }
-                        Err(e) => d.error = Some(e),
+                    } else {
+                        d.selected = 0;
+                    }
+                    d.error = error;
+                    if done {
+                        d.scanning = false;
+                        if d.error.is_none() {
+                            d.cache.insert(d.current.clone(), d.entries.clone());
+                        }
+                        if let Some(t) = tree {
+                            d.trees.push(t);
+                        }
                     }
                 }
             }
@@ -703,50 +742,135 @@ impl TuiApp {
         }
     }
 
+    fn spawn_disk_scan(
+        target: PathBuf,
+        mountpoints: Vec<String>,
+        cancel: Arc<AtomicBool>,
+        progress: Arc<Mutex<DiskScanProgress>>,
+    ) {
+        thread::spawn(move || {
+            let mut rows: HashMap<PathBuf, DiskEntry> = HashMap::new();
+            let mut last_pub = std::time::Instant::now() - std::time::Duration::from_secs(10);
+            let res = DiskTree::new(&target, &mountpoints).and_then(|mut tree| {
+                let c = cancel.clone();
+                let mut first_batch = true;
+                tree.scan_streaming(&move || c.load(Ordering::Relaxed), |batch| {
+                    for item in batch {
+                        rows.insert(item.path.clone(), item);
+                    }
+                    let now = std::time::Instant::now();
+                    if (first_batch || now.duration_since(last_pub) >= std::time::Duration::from_millis(250))
+                        && !cancel.load(Ordering::Relaxed)
+                    {
+                        first_batch = false;
+                        last_pub = now;
+                        let mut snapshot: Vec<DiskEntry> = rows.values().cloned().collect();
+                        sort_disk_entries(&mut snapshot);
+                        let mut guard = progress.lock().unwrap();
+                        guard.entries = snapshot;
+                        guard.done = false;
+                        guard.version += 1;
+                    }
+                })?;
+                Ok(tree)
+            });
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let mut final_rows: Vec<DiskEntry> = rows.into_values().collect();
+            sort_disk_entries(&mut final_rows);
+            let mut guard = progress.lock().unwrap();
+            match res {
+                Ok(tree) => {
+                    guard.entries = final_rows;
+                    guard.done = true;
+                    guard.error = None;
+                    guard.tree = Some(Arc::new(tree));
+                    guard.version += 1;
+                }
+                Err(e) => {
+                    guard.entries = final_rows;
+                    guard.done = true;
+                    guard.error = Some(e);
+                    guard.version += 1;
+                }
+            }
+        });
+    }
+
     pub fn open_disk_modal(&mut self, mount: PathBuf) {
+        let mountpoints: Vec<String> = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s["disks"].as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|d| d["mountpoint"].as_str().or_else(|| d["mount"].as_str()))
+                    .map(|s| s.to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
         let cancel = Arc::new(AtomicBool::new(false));
-        let result = Arc::new(Mutex::new(None));
-        let mut st = DiskModalState {
+        let progress = Arc::new(Mutex::new(DiskScanProgress::default()));
+        let st = DiskModalState {
             root: mount.clone(),
             current: mount.clone(),
+            mountpoints: mountpoints.clone(),
             entries: Vec::new(),
             selected: 0,
             scanning: true,
             error: None,
             cancel: cancel.clone(),
-            result: result.clone(),
+            progress: progress.clone(),
+            applied_version: 0,
+            cache: HashMap::new(),
+            trees: Vec::new(),
         };
-        let scan_path = st.current.clone();
-        thread::spawn(move || {
-            let res = DiskTree::new(&scan_path, &[]).map(|mut tree| {
-                let c = cancel.clone();
-                tree.scan(&move || c.load(Ordering::Relaxed))
-            });
-            *result.lock().unwrap() = Some(res);
-        });
-        st.scanning = true;
+        Self::spawn_disk_scan(mount, mountpoints, cancel, progress);
         self.modal = Modal::DiskUsage(st);
     }
 
-    pub fn disk_modal_navigate(&mut self, target: PathBuf) {
+    pub fn disk_modal_navigate(&mut self, target: PathBuf, refresh: bool) {
         if let Modal::DiskUsage(ref mut d) = self.modal {
             d.cancel.store(true, Ordering::Relaxed);
-            let cancel = Arc::new(AtomicBool::new(false));
-            let result = Arc::new(Mutex::new(None));
             d.current = target.clone();
-            d.scanning = true;
-            d.entries.clear();
             d.selected = 0;
             d.error = None;
+            if !refresh {
+                if let Some(cached) = d.cache.get(&target).cloned() {
+                    d.entries = cached;
+                    d.scanning = false;
+                    return;
+                }
+                if let Some(tree) = d.trees.iter().find(|t| t.directories.contains_key(&target)).cloned() {
+                    let children = tree.cached_children_readonly(&target, &|| false);
+                    d.cache.insert(target, children.clone());
+                    d.entries = children;
+                    d.scanning = false;
+                    return;
+                }
+            }
+            let cancel = Arc::new(AtomicBool::new(false));
+            let progress = Arc::new(Mutex::new(DiskScanProgress::default()));
+            d.entries.clear();
+            d.scanning = true;
             d.cancel = cancel.clone();
-            d.result = result.clone();
-            thread::spawn(move || {
-                let res = DiskTree::new(&target, &[]).map(|mut tree| {
-                    let c = cancel.clone();
-                    tree.scan(&move || c.load(Ordering::Relaxed))
-                });
-                *result.lock().unwrap() = Some(res);
-            });
+            d.progress = progress.clone();
+            d.applied_version = 0;
+            Self::spawn_disk_scan(target, d.mountpoints.clone(), cancel, progress);
+        }
+    }
+
+    pub fn disk_modal_rescan(&mut self) {
+        let cur = if let Modal::DiskUsage(ref mut d) = self.modal {
+            d.cache.clear();
+            d.trees.clear();
+            Some(d.current.clone())
+        } else {
+            None
+        };
+        if let Some(path) = cur {
+            self.disk_modal_navigate(path, true);
         }
     }
 

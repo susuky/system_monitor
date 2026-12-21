@@ -989,7 +989,8 @@ impl Collector {
             let mount = parts[1].replace("\\040", " ").replace("\\011", "\t");
             let fstype = parts[2];
             if PSEUDO_FS.contains(&fstype) { continue; }
-            if !device.starts_with('/') && !matches!(fstype, "9p" | "drvfs" | "nfs" | "nfs4" | "cifs") { continue; }
+            if device.starts_with("/dev/loop") || device.starts_with("/dev/ram") { continue; }
+            if fstype == "overlay" && mount != "/" { continue; }
             if mount.starts_with("/snap/") || mount.starts_with("/sys/") || mount.starts_with("/proc/") { continue; }
             if self.wsl && (mount.starts_with("/usr/lib/wsl/") || mount.starts_with("/usr/src/linux-headers-") || mount == "/init" || mount.starts_with("/mnt/wsl")) { continue; }
             if !seen_mounts.insert(mount.clone()) { continue; }
@@ -1016,9 +1017,9 @@ impl Collector {
             }));
         }
         rows.sort_by(|a, b| {
-            let pa = a.get("percent").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let pb = b.get("percent").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            pb.partial_cmp(&pa).unwrap_or(std::cmp::Ordering::Equal)
+            let ma = a.get("mount").and_then(|v| v.as_str()).unwrap_or("");
+            let mb = b.get("mount").and_then(|v| v.as_str()).unwrap_or("");
+            (ma != "/").cmp(&(mb != "/")).then_with(|| ma.cmp(mb))
         });
         rows
     }
