@@ -1,0 +1,14 @@
+pub mod alerts;
+pub mod cli;
+pub mod collector;
+pub mod disk_usage;
+pub mod fleet;
+pub mod formatting;
+pub mod gpu_demo;
+pub mod history;
+pub mod notifications;
+pub mod processes;
+pub mod settings;
+pub mod swap;
+pub mod tui;
+pub mod web;
