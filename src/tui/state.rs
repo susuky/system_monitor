@@ -1,11 +1,12 @@
-//! TUI state, modal state machines, and live controller integration.
+//! TUI state, hit-testing regions, modal state machines, and live controller integration.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+use ratatui::layout::Rect;
 use serde_json::{json, Value};
 
 use crate::disk_usage::{DiskEntry, DiskTree};
@@ -61,6 +62,27 @@ impl SortBy {
     }
 }
 
+/// Interactive click regions captured during the last render frame.
+#[derive(Debug, Default, Clone)]
+pub struct HitRegions {
+    pub tabs: Vec<(Rect, Page)>,
+    pub alert_btn: Option<Rect>,
+    pub tools_btn: Option<Rect>,
+    pub swap_line: Option<Rect>,
+    pub core_sort_btn: Option<Rect>,
+    pub core_busy_chk: Option<Rect>,
+    pub search_box: Option<Rect>,
+    pub sort_cpu_btn: Option<Rect>,
+    pub sort_mem_btn: Option<Rect>,
+    pub proc_rows: Vec<(Rect, usize)>,
+    pub proc_headers: Vec<(Rect, &'static str)>,
+    pub fs_rows: Vec<(Rect, String)>,
+    pub gpu_proc_rows: Vec<(Rect, usize)>,
+    pub net_proc_rows: Vec<(Rect, usize)>,
+    pub storage_fs_rows: Vec<(Rect, String)>,
+    pub modal_items: Vec<(Rect, usize)>,
+}
+
 #[derive(Debug, Clone)]
 pub struct DiskModalState {
     pub root: PathBuf,
@@ -108,8 +130,20 @@ pub struct SettingsModalState {
 }
 
 #[derive(Debug, Clone)]
+pub struct CommandModalState {
+    pub title: String,
+    pub command: String,
+    pub cwd: Option<String>,
+    pub script: Option<String>,
+    pub kill_pid: Option<u32>,
+    pub kill_create_time: Option<f64>,
+    pub kill_name: Option<String>,
+}
+
+#[derive(Debug, Clone)]
 pub enum Modal {
     None,
+    Command(CommandModalState),
     ProcessInspect {
         pid: u32,
         create_time: f64,
@@ -147,16 +181,25 @@ pub struct TuiApp {
     pub sort_desc: bool,
     pub tree_mode: bool,
     pub proc_selected: usize,
+    pub cpu_selected: usize,
+    pub gpu_proc_selected: usize,
     pub disk_selected: usize,
+    pub net_proc_selected: usize,
+    pub hardware_scroll: usize,
     pub core_by_busy: bool,
+    pub busy_only: bool,
     pub cpu_hist: VecDeque<f64>,
     pub mem_hist: VecDeque<f64>,
-    pub gpu_hist: VecDeque<f64>,
+    pub gpu_hists: HashMap<String, VecDeque<f64>>,
+    pub disk_hist: VecDeque<(Option<f64>, Option<f64>)>,
     pub net_rx_hist: VecDeque<f64>,
     pub net_tx_hist: VecDeque<f64>,
     pub modal: Modal,
     pub banner_msg: String,
+    pub swap_clear_running: bool,
     pub should_quit: bool,
+    pub hits: HitRegions,
+    pub last_click_proc: Option<usize>,
 }
 
 impl TuiApp {
@@ -177,17 +220,30 @@ impl TuiApp {
             sort_desc: true,
             tree_mode: false,
             proc_selected: 0,
+            cpu_selected: 0,
+            gpu_proc_selected: 0,
             disk_selected: 0,
+            net_proc_selected: 0,
+            hardware_scroll: 0,
             core_by_busy: false,
+            busy_only: false,
             cpu_hist: VecDeque::with_capacity(90),
             mem_hist: VecDeque::with_capacity(90),
-            gpu_hist: VecDeque::with_capacity(90),
+            gpu_hists: HashMap::new(),
+            disk_hist: VecDeque::with_capacity(90),
             net_rx_hist: VecDeque::with_capacity(90),
             net_tx_hist: VecDeque::with_capacity(90),
             modal: Modal::None,
             banner_msg: String::new(),
+            swap_clear_running: false,
             should_quit: false,
+            hits: HitRegions::default(),
+            last_click_proc: None,
         }
+    }
+
+    pub fn is_zh(&self) -> bool {
+        self.settings.language.starts_with("zh")
     }
 
     pub fn current_host_id(&self) -> Option<&str> {
@@ -230,23 +286,77 @@ impl TuiApp {
         }
         self.active_events = state["active_events"].as_array().cloned().unwrap_or_default();
         if let Some(snap) = state.get("snapshot").filter(|v| !v.is_null()) {
-            let push_cap = |q: &mut VecDeque<f64>, val: f64| {
-                if q.len() >= 90 { q.pop_front(); }
-                q.push_back(val);
-            };
-            if let Some(c) = snap["cpu"]["percent"].as_f64() { push_cap(&mut self.cpu_hist, c); }
-            if let Some(m) = snap["memory"]["percent"].as_f64() { push_cap(&mut self.mem_hist, m); }
-            if let Some(g) = snap["gpu"]["devices"][0]["utilization"].as_f64() { push_cap(&mut self.gpu_hist, g); }
-            push_cap(&mut self.net_rx_hist, snap["network"]["recv_bps"].as_f64().unwrap_or(0.0));
-            push_cap(&mut self.net_tx_hist, snap["network"]["send_bps"].as_f64().unwrap_or(0.0));
+            let new_ts = snap["timestamp"].as_f64();
+            let old_ts = self.snapshot.as_ref().and_then(|s| s["timestamp"].as_f64());
+            let is_new = new_ts.is_some() && new_ts != old_ts;
+
+            if is_new || self.cpu_hist.is_empty() {
+                let push_cap = |q: &mut VecDeque<f64>, val: f64| {
+                    if q.len() >= 90 {
+                        q.pop_front();
+                    }
+                    q.push_back(val);
+                };
+                if let Some(c) = snap["cpu"]["percent"].as_f64() {
+                    push_cap(&mut self.cpu_hist, c);
+                }
+                if let Some(m) = snap["memory"]["percent"].as_f64() {
+                    push_cap(&mut self.mem_hist, m);
+                }
+                if let Some(devs) = snap["gpu"]["devices"].as_array() {
+                    for g in devs {
+                        let key = g["uuid"]
+                            .as_str()
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| g["index"].as_u64().unwrap_or(0).to_string());
+                        if let Some(u) = g["utilization"].as_f64() {
+                            let q = self
+                                .gpu_hists
+                                .entry(key)
+                                .or_insert_with(|| VecDeque::with_capacity(90));
+                            if q.len() >= 90 {
+                                q.pop_front();
+                            }
+                            q.push_back(u);
+                        }
+                    }
+                }
+                // Disk throughput: sum read_bps / write_bps across disk_io devices
+                let (r_sum, w_sum) = if let Some(io) = snap["disk_io"].as_array() {
+                    let mut has_r = false;
+                    let mut has_w = false;
+                    let mut rs = 0.0;
+                    let mut ws = 0.0;
+                    for d in io {
+                        if let Some(v) = d["read_bps"].as_f64() {
+                            has_r = true;
+                            rs += v;
+                        }
+                        if let Some(v) = d["write_bps"].as_f64() {
+                            has_w = true;
+                            ws += v;
+                        }
+                    }
+                    (has_r.then_some(rs), has_w.then_some(ws))
+                } else {
+                    (None, None)
+                };
+                if self.disk_hist.len() >= 90 {
+                    self.disk_hist.pop_front();
+                }
+                self.disk_hist.push_back((r_sum, w_sum));
+
+                push_cap(&mut self.net_rx_hist, snap["network"]["recv_bps"].as_f64().unwrap_or(0.0));
+                push_cap(&mut self.net_tx_hist, snap["network"]["send_bps"].as_f64().unwrap_or(0.0));
+            }
             self.snapshot = Some(snap.clone());
         }
     }
-}
 
-impl TuiApp {
     pub fn visible_processes(&self) -> Vec<Value> {
-        let Some(ref snap) = self.snapshot else { return Vec::new(); };
+        let Some(ref snap) = self.snapshot else {
+            return Vec::new();
+        };
         let raw = snap["processes"].as_array().cloned().unwrap_or_default();
         if self.tree_mode {
             return process_tree(&raw, self.sort_by.key(), self.sort_desc, &self.search_query);
@@ -255,120 +365,289 @@ impl TuiApp {
         let mut rows: Vec<Value> = if q.is_empty() {
             raw
         } else {
-            raw.into_iter().filter(|p| {
-                p["name"].as_str().unwrap_or("").to_lowercase().contains(&q)
-                    || p["user"].as_str().unwrap_or("").to_lowercase().contains(&q)
-                    || p["command"].as_str().unwrap_or("").to_lowercase().contains(&q)
-                    || p["pid"].as_u64().map(|n| n.to_string()).unwrap_or_default().contains(&q)
-            }).collect()
+            raw.into_iter()
+                .filter(|p| {
+                    p["name"].as_str().unwrap_or("").to_lowercase().contains(&q)
+                        || p["user"].as_str().unwrap_or("").to_lowercase().contains(&q)
+                        || p["command"].as_str().unwrap_or("").to_lowercase().contains(&q)
+                        || p["pid"]
+                            .as_u64()
+                            .map(|n| n.to_string())
+                            .unwrap_or_default()
+                            .contains(&q)
+                })
+                .collect()
         };
         let desc = self.sort_desc;
         rows.sort_by(|a, b| {
             let ord = match self.sort_by {
-                SortBy::Cpu => a["cpu"].as_f64().unwrap_or(0.0).partial_cmp(&b["cpu"].as_f64().unwrap_or(0.0)).unwrap_or(std::cmp::Ordering::Equal),
-                SortBy::Memory => a["memory"].as_f64().unwrap_or(0.0).partial_cmp(&b["memory"].as_f64().unwrap_or(0.0)).unwrap_or(std::cmp::Ordering::Equal),
-                SortBy::Swap => a["swap"].as_f64().unwrap_or(0.0).partial_cmp(&b["swap"].as_f64().unwrap_or(0.0)).unwrap_or(std::cmp::Ordering::Equal),
+                SortBy::Cpu => a["cpu"]
+                    .as_f64()
+                    .unwrap_or(-1.0)
+                    .partial_cmp(&b["cpu"].as_f64().unwrap_or(-1.0))
+                    .unwrap_or(std::cmp::Ordering::Equal),
+                SortBy::Memory => a["memory"]
+                    .as_f64()
+                    .unwrap_or(-1.0)
+                    .partial_cmp(&b["memory"].as_f64().unwrap_or(-1.0))
+                    .unwrap_or(std::cmp::Ordering::Equal),
+                SortBy::Swap => a["swap"]
+                    .as_f64()
+                    .unwrap_or(-1.0)
+                    .partial_cmp(&b["swap"].as_f64().unwrap_or(-1.0))
+                    .unwrap_or(std::cmp::Ordering::Equal),
                 SortBy::Net => {
-                    let va = a["net_recv_bps"].as_f64().unwrap_or(0.0) + a["net_send_bps"].as_f64().unwrap_or(0.0);
-                    let vb = b["net_recv_bps"].as_f64().unwrap_or(0.0) + b["net_send_bps"].as_f64().unwrap_or(0.0);
+                    let va = a["net_recv_bps"].as_f64().unwrap_or(0.0)
+                        + a["net_send_bps"].as_f64().unwrap_or(0.0);
+                    let vb = b["net_recv_bps"].as_f64().unwrap_or(0.0)
+                        + b["net_send_bps"].as_f64().unwrap_or(0.0);
                     va.partial_cmp(&vb).unwrap_or(std::cmp::Ordering::Equal)
                 }
                 SortBy::Pid => a["pid"].as_u64().unwrap_or(0).cmp(&b["pid"].as_u64().unwrap_or(0)),
                 SortBy::Name => a["name"].as_str().unwrap_or("").cmp(b["name"].as_str().unwrap_or("")),
             };
-            if desc { ord.reverse() } else { ord }
+            let primary = if desc { ord.reverse() } else { ord };
+            if primary == std::cmp::Ordering::Equal {
+                a["pid"].as_u64().unwrap_or(0).cmp(&b["pid"].as_u64().unwrap_or(0))
+            } else {
+                primary
+            }
         });
         rows
     }
 
+    pub fn gpu_process_rows(&self) -> Vec<(u64, Value)> {
+        let Some(ref snap) = self.snapshot else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        if let Some(devs) = snap["gpu"]["devices"].as_array() {
+            for g in devs {
+                let dev_idx = g["index"].as_u64().unwrap_or(0);
+                if let Some(ps) = g["processes"].as_array() {
+                    for p in ps {
+                        out.push((dev_idx, p.clone()));
+                    }
+                }
+            }
+        }
+        out.sort_by(|a, b| {
+            let ga = a.1["gpu_utilization"].as_f64().unwrap_or(-1.0);
+            let gb = b.1["gpu_utilization"].as_f64().unwrap_or(-1.0);
+            gb.partial_cmp(&ga)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| {
+                    b.1["memory"]
+                        .as_u64()
+                        .unwrap_or(0)
+                        .cmp(&a.1["memory"].as_u64().unwrap_or(0))
+                })
+                .then_with(|| a.0.cmp(&b.0))
+                .then_with(|| {
+                    a.1["pid"]
+                        .as_u64()
+                        .unwrap_or(0)
+                        .cmp(&b.1["pid"].as_u64().unwrap_or(0))
+                })
+        });
+        out
+    }
+
     pub fn selected_process(&self) -> Option<Value> {
+        if self.page == Page::Gpu {
+            let gp = self.gpu_process_rows();
+            if let Some((_, p)) = gp.get(self.gpu_proc_selected.min(gp.len().saturating_sub(1))) {
+                let pid = p["pid"].as_u64().unwrap_or(0);
+                if let Some(ref snap) = self.snapshot {
+                    if let Some(full) = snap["processes"]
+                        .as_array()
+                        .and_then(|arr| arr.iter().find(|x| x["pid"].as_u64() == Some(pid)))
+                    {
+                        return Some(full.clone());
+                    }
+                }
+                return Some(p.clone());
+            }
+        }
         let rows = self.visible_processes();
-        if rows.is_empty() { return None; }
+        if rows.is_empty() {
+            return None;
+        }
         let idx = self.proc_selected.min(rows.len() - 1);
         rows.into_iter().nth(idx)
     }
 
     pub fn toggle_language(&mut self) {
-        let next = if self.settings.language.starts_with("zh") { "en" } else { "zh-TW" };
+        let next = if self.is_zh() { "en" } else { "zh-TW" };
         self.settings.language = next.to_string();
         let _ = save_settings(&json!({ "language": next }));
-        self.banner_msg = if next == "zh-TW" { "語言已切換為繁體中文".into() } else { "Language switched to English".into() };
+        self.banner_msg = if next == "zh-TW" {
+            "語言已切換為繁體中文".into()
+        } else {
+            "Language switched to English".into()
+        };
+    }
+
+    pub fn toggle_sort_column(&mut self, col: &str) {
+        let target = match col {
+            "pid" => SortBy::Pid,
+            "cpu" => SortBy::Cpu,
+            "memory" => SortBy::Memory,
+            "swap" => SortBy::Swap,
+            "net" => SortBy::Net,
+            "name" | "command" | "user" => SortBy::Name,
+            _ => return,
+        };
+        if self.sort_by == target {
+            self.sort_desc = !self.sort_desc;
+        } else {
+            self.sort_by = target;
+            self.sort_desc = matches!(target, SortBy::Cpu | SortBy::Memory | SortBy::Swap | SortBy::Net);
+        }
     }
 
     pub fn cycle_host(&mut self, delta: isize) {
-        if self.host_ids.len() <= 1 { return; }
+        if self.host_ids.len() <= 1 {
+            return;
+        }
         let len = self.host_ids.len() as isize;
         self.host_idx = ((self.host_idx as isize + delta).rem_euclid(len)) as usize;
         self.cpu_hist.clear();
         self.mem_hist.clear();
-        self.gpu_hist.clear();
+        self.gpu_hists.clear();
+        self.disk_hist.clear();
         self.net_rx_hist.clear();
         self.net_tx_hist.clear();
         self.refresh();
     }
 
-    pub fn open_process_inspect(&mut self) {
-        let Some(p) = self.selected_process() else { return; };
-        let pid = p["pid"].as_u64().unwrap_or(0) as u32;
-        let ct = p["create_time"].as_f64().unwrap_or(0.0);
-        let is_local = self.host_idx == 0;
-        let info = if is_local {
-            inspect_process(pid, ct, Some(&p)).unwrap_or_else(|e| json!({
-                "pid": pid, "name": p["name"], "user": p["user"], "command": p["command"],
-                "error": e.detail,
-            }))
+    pub fn open_command_modal(&mut self, proc: &Value, gpu_dev: Option<u64>, allow_kill: bool) {
+        let pid = proc["pid"].as_u64().unwrap_or(0) as u32;
+        let name = proc["name"].as_str().unwrap_or("?").to_string();
+        let command = proc["command"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&name)
+            .to_string();
+        let create_time = proc["create_time"].as_f64();
+        let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).ok().map(|p| p.display().to_string());
+        let script: Option<String> = None;
+        let title = if let Some(dev) = gpu_dev {
+            format!("GPU {dev}  ·  PID {pid}")
         } else {
-            p.clone()
+            format!("PID {pid}")
         };
-        self.modal = Modal::ProcessInspect { pid, create_time: ct, info, status: String::new() };
+        self.modal = Modal::Command(CommandModalState {
+            title,
+            command,
+            cwd,
+            script,
+            kill_pid: if allow_kill { Some(pid) } else { None },
+            kill_create_time: if allow_kill { create_time } else { None },
+            kill_name: if allow_kill { Some(name) } else { None },
+        });
     }
 
-    pub fn run_process_action(&mut self, action: &str, priority: Option<&str>) {
-        if let Modal::ProcessInspect { pid, create_time, ref mut status, .. } = self.modal {
-            if self.host_idx != 0 {
-                *status = "Remote host process control is disabled".into();
-                return;
+    pub fn open_process_inspect(&mut self) {
+        let Some(p) = self.selected_process() else {
+            self.banner_msg = if self.is_zh() {
+                "請先選取程序".into()
+            } else {
+                "Select a process first".into()
+            };
+            return;
+        };
+        let pid = p["pid"].as_u64().unwrap_or(0) as u32;
+        let ct = p["create_time"].as_f64().unwrap_or(0.0);
+        match inspect_process(pid, ct, self.snapshot.as_ref()) {
+            Ok(info) => {
+                self.modal = Modal::ProcessInspect {
+                    pid,
+                    create_time: ct,
+                    info,
+                    status: String::new(),
+                };
             }
-            match control_process(pid, create_time, action, priority) {
-                Ok(res) => *status = format!("OK: {action} ({})", res["status"].as_str().unwrap_or("done")),
-                Err(e) => *status = format!("Error: {}", e.detail),
-            }
+            Err(e) => self.banner_msg = e.to_string(),
         }
     }
 
     pub fn open_kill_confirm(&mut self, force: bool) {
-        if self.host_idx != 0 {
-            self.banner_msg = "Cannot kill processes on remote SSH host".into();
+        if let Modal::Command(ref c) = self.modal {
+            if let (Some(pid), Some(ct), Some(ref name)) = (c.kill_pid, c.kill_create_time, &c.kill_name) {
+                self.modal = Modal::KillConfirm {
+                    pid,
+                    create_time: ct,
+                    name: name.clone(),
+                    force,
+                };
+                return;
+            }
+        }
+        let Some(p) = self.selected_process() else {
+            return;
+        };
+        let pid = p["pid"].as_u64().unwrap_or(0) as u32;
+        if pid <= 1 || pid == std::process::id() {
+            self.banner_msg = if self.is_zh() {
+                format!("無法強制結束 PID {pid}")
+            } else {
+                format!("Cannot kill PID {pid}")
+            };
             return;
         }
-        let Some(p) = self.selected_process() else { return; };
+        let ct = p["create_time"].as_f64().unwrap_or(0.0);
+        let name = p["name"].as_str().unwrap_or("?").to_string();
         self.modal = Modal::KillConfirm {
-            pid: p["pid"].as_u64().unwrap_or(0) as u32,
-            create_time: p["create_time"].as_f64().unwrap_or(0.0),
-            name: p["name"].as_str().unwrap_or("?").to_string(),
+            pid,
+            create_time: ct,
+            name,
             force,
         };
     }
 
-    pub fn confirm_kill(&mut self) {
-        if let Modal::KillConfirm { pid, create_time, force, .. } = self.modal.clone() {
-            let act = if force { "kill" } else { "terminate" };
-            match control_process(pid, create_time, act, None) {
-                Ok(_) => self.banner_msg = format!("Sent {act} to PID {pid}"),
-                Err(e) => self.banner_msg = format!("Failed ({pid}): {}", e.detail),
+    pub fn execute_kill(&mut self) {
+        if let Modal::KillConfirm {
+            pid,
+            create_time,
+            force,
+            ..
+        } = self.modal.clone()
+        {
+            let action = if force { "kill" } else { "terminate" };
+            match control_process(pid, create_time, action, None) {
+                Ok(_) => {
+                    self.banner_msg = if self.is_zh() {
+                        format!("已送出強制結束指令給 PID {pid}")
+                    } else {
+                        format!("Kill sent to PID {pid}")
+                    };
+                }
+                Err(e) => self.banner_msg = e.to_string(),
             }
             self.modal = Modal::None;
         }
     }
 
-    pub fn open_disk_usage(&mut self, mount: PathBuf) {
-        let mountpoints: Vec<String> = self.snapshot.as_ref()
-            .and_then(|s| s["disks"].as_array())
-            .map(|arr| arr.iter().filter_map(|d| d["mount"].as_str().map(|s| s.to_string())).collect())
-            .unwrap_or_default();
+    pub fn execute_inspect_action(&mut self, action: &str, priority: Option<&str>) {
+        if let Modal::ProcessInspect {
+            pid,
+            create_time,
+            ref mut status,
+            ..
+        } = self.modal
+        {
+            match control_process(pid, create_time, action, priority) {
+                Ok(_) => *status = format!("OK: {action}"),
+                Err(e) => *status = format!("Error: {e}"),
+            }
+        }
+    }
+
+    pub fn open_disk_modal(&mut self, mount: PathBuf) {
         let cancel = Arc::new(AtomicBool::new(false));
-        let result: Arc<Mutex<Option<Result<Vec<DiskEntry>, String>>>> = Arc::new(Mutex::new(None));
-        let state = DiskModalState {
+        let result = Arc::new(Mutex::new(None));
+        let mut st = DiskModalState {
             root: mount.clone(),
             current: mount.clone(),
             entries: Vec::new(),
@@ -378,31 +657,52 @@ impl TuiApp {
             cancel: cancel.clone(),
             result: result.clone(),
         };
-        self.modal = Modal::DiskUsage(state);
+        let scan_path = st.current.clone();
         thread::spawn(move || {
-            let res = DiskTree::new(&mount, &mountpoints).map(|mut tree| {
+            let res = DiskTree::new(&scan_path, &[]).map(|mut tree| {
                 let c = cancel.clone();
-                tree.scan(&move || c.load(Ordering::SeqCst))
+                tree.scan(&move || c.load(Ordering::Relaxed))
             });
             *result.lock().unwrap() = Some(res);
         });
+        st.scanning = true;
+        self.modal = Modal::DiskUsage(st);
     }
 
-    pub fn drill_disk_usage(&mut self, path: PathBuf) {
-        if let Modal::DiskUsage(ref d) = self.modal {
-            d.cancel.store(true, Ordering::SeqCst);
+    pub fn disk_modal_navigate(&mut self, target: PathBuf) {
+        if let Modal::DiskUsage(ref mut d) = self.modal {
+            d.cancel.store(true, Ordering::Relaxed);
+            let cancel = Arc::new(AtomicBool::new(false));
+            let result = Arc::new(Mutex::new(None));
+            d.current = target.clone();
+            d.scanning = true;
+            d.entries.clear();
+            d.selected = 0;
+            d.error = None;
+            d.cancel = cancel.clone();
+            d.result = result.clone();
+            thread::spawn(move || {
+                let res = DiskTree::new(&target, &[]).map(|mut tree| {
+                    let c = cancel.clone();
+                    tree.scan(&move || c.load(Ordering::Relaxed))
+                });
+                *result.lock().unwrap() = Some(res);
+            });
         }
-        self.open_disk_usage(path);
     }
 
     pub fn open_swap_modal(&mut self) {
         let devices = swap_devices().unwrap_or_default();
-        let (avail, used, total) = self.snapshot.as_ref().map(|s| (
-            s["memory"]["available"].as_u64().unwrap_or(0),
-            s["memory"]["swap"]["used"].as_u64().unwrap_or(0),
-            s["memory"]["total"].as_u64().unwrap_or(0),
-        )).unwrap_or((0, 0, 0));
-        let can_clear = !devices.is_empty() && used > 0 && enough_memory(avail, used, total);
+        let can_clear = self
+            .snapshot
+            .as_ref()
+            .map(|s| {
+                let swap_used = s["memory"]["swap"]["used"].as_u64().unwrap_or(0);
+                let mem_avail = s["memory"]["available"].as_u64().unwrap_or(0);
+                let mem_total = s["memory"]["total"].as_u64().unwrap_or(0);
+                enough_memory(mem_avail, swap_used, mem_total)
+            })
+            .unwrap_or(false);
         self.modal = Modal::Swap(SwapModalState {
             devices,
             can_clear,
@@ -412,72 +712,60 @@ impl TuiApp {
         });
     }
 
-    pub fn run_swap_clear(&mut self) {
-        if let Modal::Swap(ref mut st) = self.modal {
-            let mut last = String::new();
-            match clear_swap(|m| last = m.to_string()) {
+    pub fn execute_swap_clear(&mut self) {
+        if let Modal::Swap(ref mut sw) = self.modal {
+            self.swap_clear_running = true;
+            match clear_swap(|_| {}) {
                 Ok(()) => {
-                    st.status = if last.is_empty() { "Swap cleared".into() } else { last };
-                    st.error = None;
-                    st.confirm = false;
-                    st.devices = swap_devices().unwrap_or_default();
+                    sw.status = "Swap cleared".into();
+                    sw.error = None;
+                    sw.confirm = false;
+                    sw.devices = swap_devices().unwrap_or_default();
                 }
                 Err(e) => {
-                    st.error = Some(e);
-                    st.confirm = false;
+                    sw.error = Some(e);
+                    sw.confirm = false;
                 }
             }
+            self.swap_clear_running = false;
         }
     }
 
     pub fn open_history_modal(&mut self) {
-        self.modal = Modal::History(HistoryModalState {
+        let mut st = HistoryModalState {
             window_idx: 0,
             points: Vec::new(),
             selected: 0,
             peak_snapshot: None,
-        });
-        self.reload_history();
+        };
+        self.load_history_points(&mut st);
+        self.modal = Modal::History(st);
     }
 
-    pub fn reload_history(&mut self) {
-        let windows = [3600.0, 21600.0, 86400.0, 604800.0];
-        let win_idx = match self.modal {
-            Modal::History(ref h) => h.window_idx.min(3),
-            _ => return,
+    pub fn load_history_points(&self, st: &mut HistoryModalState) {
+        let secs = match st.window_idx {
+            0 => 3600.0,
+            1 => 21600.0,
+            2 => 86400.0,
+            _ => 604800.0,
         };
-        let hist = self.controller.history(self.current_host_id(), windows[win_idx], 120);
-        let pts = hist["points"].as_array().cloned().unwrap_or_default();
-        if let Modal::History(ref mut h) = self.modal {
-            h.points = pts;
-            h.selected = h.points.len().saturating_sub(1);
-            h.peak_snapshot = None;
-        }
-    }
-
-    pub fn inspect_history_point(&mut self) {
-        let ts = match self.modal {
-            Modal::History(ref h) => h.points.get(h.selected).and_then(|p| p["timestamp"].as_f64()),
-            _ => None,
-        };
-        if let Some(t) = ts {
-            let res = self.controller.snapshot_at(self.current_host_id(), t);
-            if let Modal::History(ref mut h) = self.modal {
-                h.peak_snapshot = res.get("snapshot").filter(|v| !v.is_null()).cloned();
-            }
-        }
+        let host = self.current_host_id().unwrap_or("local");
+        let resp = self.controller.history(Some(host), secs, 240);
+        st.points = resp["points"].as_array().cloned().unwrap_or_default();
+        st.selected = st.points.len().saturating_sub(1);
+        st.peak_snapshot = None;
     }
 
     pub fn open_alerts_modal(&mut self) {
-        let active_only = false;
-        let evs = self.controller.events(self.current_host_id(), active_only, 100)["events"]
-            .as_array().cloned().unwrap_or_default();
-        self.modal = Modal::Alerts(AlertsModalState {
-            active_only,
-            events: evs,
+        let mut st = AlertsModalState {
+            active_only: false,
+            events: Vec::new(),
             selected: 0,
             status: String::new(),
-        });
+        };
+        let resp = self.controller.events(None, false, 100);
+        st.events = resp["events"].as_array().cloned().unwrap_or_default();
+        self.modal = Modal::Alerts(st);
     }
 
     pub fn reload_alerts(&mut self) {
@@ -485,11 +773,12 @@ impl TuiApp {
             Modal::Alerts(ref a) => a.active_only,
             _ => return,
         };
-        let evs = self.controller.events(self.current_host_id(), active_only, 100)["events"]
-            .as_array().cloned().unwrap_or_default();
+        let resp = self.controller.events(None, active_only, 100);
         if let Modal::Alerts(ref mut a) = self.modal {
-            a.events = evs;
-            if a.selected >= a.events.len() { a.selected = a.events.len().saturating_sub(1); }
+            a.events = resp["events"].as_array().cloned().unwrap_or_default();
+            if a.selected >= a.events.len() {
+                a.selected = a.events.len().saturating_sub(1);
+            }
         }
     }
 
@@ -498,32 +787,32 @@ impl TuiApp {
             Modal::Alerts(ref a) => a.events.get(a.selected).and_then(|e| e["id"].as_i64()),
             _ => None,
         };
-        if let Some(eid) = id {
-            let msg = match self.controller.acknowledge(eid) {
-                Ok(true) => format!("Acknowledged #{eid}"),
-                Ok(false) => format!("Already acknowledged #{eid}"),
-                Err(e) => format!("Error: {e}"),
-            };
+        if let Some(id) = id {
+            let _ = self.controller.acknowledge(id);
             self.reload_alerts();
-            if let Modal::Alerts(ref mut a) = self.modal { a.status = msg; }
+            if let Modal::Alerts(ref mut a) = self.modal {
+                a.status = format!("Acknowledged #{id}");
+            }
         }
     }
 
     pub fn open_settings_modal(&mut self) {
         let s = &self.settings;
+        let opt = |v: Option<f64>| v.map(|x| format!("{x}")).unwrap_or_default();
         let fields = vec![
-            ("interval", format!("{}", s.interval)),
             ("language", s.language.clone()),
+            ("interval", format!("{}", s.interval)),
             ("retention_days", format!("{}", s.retention_days)),
             ("alerts_enabled", format!("{}", s.alerts_enabled)),
             ("alert_duration", format!("{}", s.alert_duration)),
-            ("thresholds.cpu", s.thresholds.cpu.map(|v| v.to_string()).unwrap_or_default()),
-            ("thresholds.memory", s.thresholds.memory.map(|v| v.to_string()).unwrap_or_default()),
-            ("thresholds.gpu_memory", s.thresholds.gpu_memory.map(|v| v.to_string()).unwrap_or_default()),
-            ("thresholds.gpu_temperature", s.thresholds.gpu_temperature.map(|v| v.to_string()).unwrap_or_default()),
-            ("thresholds.disk", s.thresholds.disk.map(|v| v.to_string()).unwrap_or_default()),
+            ("cpu", opt(s.thresholds.cpu)),
+            ("memory", opt(s.thresholds.memory)),
+            ("disk", opt(s.thresholds.disk)),
+            ("gpu_temperature", opt(s.thresholds.gpu_temperature)),
+            ("gpu_memory", opt(s.thresholds.gpu_memory)),
+            ("gpu_idle", opt(s.thresholds.gpu_idle)),
             ("notification_webhook_url", s.notification_webhook_url.clone()),
-            ("notification_webhook_format", s.notification_webhook_format.clone()),
+            ("web_port", format!("{}", s.web_port)),
         ];
         self.modal = Modal::Settings(SettingsModalState {
             fields,
@@ -536,41 +825,75 @@ impl TuiApp {
 
     pub fn save_settings_modal(&mut self) {
         let fields = match self.modal {
-            Modal::Settings(ref s) => s.fields.clone(),
+            Modal::Settings(ref st) => st.fields.clone(),
             _ => return,
         };
-        let get = |k: &str| fields.iter().find(|(fk, _)| *fk == k).map(|(_, v)| v.clone()).unwrap_or_default();
-        let patch = json!({
-            "interval": get("interval").parse::<f64>().unwrap_or(self.settings.interval),
+        let get = |k: &str| {
+            fields
+                .iter()
+                .find(|(fk, _)| *fk == k)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        };
+        let f = |k: &str, d: f64| get(k).parse::<f64>().unwrap_or(d);
+        let u = |k: &str, d: u64| get(k).parse::<u64>().unwrap_or(d);
+        let b = |k: &str| matches!(get(k).to_lowercase().as_str(), "true" | "1" | "yes" | "on");
+        let opt_f = |k: &str| {
+            let v = get(k);
+            if v.trim().is_empty() { Value::Null } else { v.parse::<f64>().map(Value::from).unwrap_or(Value::Null) }
+        };
+        let payload = json!({
             "language": get("language"),
-            "retention_days": get("retention_days").parse::<i64>().unwrap_or(self.settings.retention_days),
-            "alerts_enabled": matches!(get("alerts_enabled").to_lowercase().as_str(), "true" | "1" | "yes"),
-            "alert_duration": get("alert_duration").parse::<f64>().unwrap_or(self.settings.alert_duration),
+            "interval": f("interval", 1.0),
+            "retention_days": u("retention_days", 7),
+            "alerts_enabled": b("alerts_enabled"),
+            "alert_duration": f("alert_duration", 30.0),
             "thresholds": {
-                "cpu": get("thresholds.cpu").trim().parse::<f64>().ok(),
-                "memory": get("thresholds.memory").trim().parse::<f64>().ok(),
-                "gpu_memory": get("thresholds.gpu_memory").trim().parse::<f64>().ok(),
-                "gpu_temperature": get("thresholds.gpu_temperature").trim().parse::<f64>().ok(),
-                "disk": get("thresholds.disk").trim().parse::<f64>().ok(),
+                "cpu": opt_f("cpu"),
+                "memory": opt_f("memory"),
+                "disk": opt_f("disk"),
+                "gpu_temperature": opt_f("gpu_temperature"),
+                "gpu_memory": opt_f("gpu_memory"),
+                "gpu_idle": opt_f("gpu_idle"),
             },
             "notification_webhook_url": get("notification_webhook_url"),
-            "notification_webhook_format": get("notification_webhook_format"),
+            "web_port": u("web_port", 8765),
         });
-        let msg = match self.controller.update_settings(&patch) {
-            Ok(_) => {
-                self.settings = crate::settings::load_settings();
-                "Settings saved".into()
+        match self.controller.update_settings(&payload) {
+            Ok(updated) => {
+                if let Ok(parsed) = serde_json::from_value::<Settings>(updated) {
+                    self.settings = parsed;
+                }
+                if let Modal::Settings(ref mut st) = self.modal {
+                    st.status = if self.settings.language.starts_with("zh") {
+                        "設定已儲存".into()
+                    } else {
+                        "Settings saved".into()
+                    };
+                }
             }
-            Err(e) => format!("Error: {e}"),
-        };
-        if let Modal::Settings(ref mut s) = self.modal { s.status = msg; }
+            Err(e) => {
+                if let Modal::Settings(ref mut st) = self.modal {
+                    st.status = format!("Error: {e}");
+                }
+            }
+        }
     }
 
-    pub fn test_webhook_modal(&mut self) {
-        let msg = match self.controller.test_notification(None) {
-            Ok(_) => "Test webhook sent!".into(),
-            Err(e) => format!("Webhook error: {e}"),
+    pub fn launch_web_dashboard(&mut self) {
+        let host = "127.0.0.1".to_string();
+        let port = self.settings.web_port;
+        let url = format!("http://{host}:{port}");
+        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("vital"));
+        let _ = std::process::Command::new(exe)
+            .args(["--web", "--host", &host, "--port", &port.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        self.banner_msg = if self.is_zh() {
+            format!("網頁已開啟：{url}")
+        } else {
+            format!("Dashboard ready: {url}")
         };
-        if let Modal::Settings(ref mut s) = self.modal { s.status = msg; }
     }
 }

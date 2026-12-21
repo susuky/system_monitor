@@ -1,19 +1,23 @@
-//! Centered modal popups for all interactive tools & dialogs.
+//! Modal overlays matching Python Vital's dark theme and all 10 interactive screens.
 
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Row, Table, Wrap};
 use ratatui::Frame;
 
-use crate::formatting::{number, size};
-use crate::tui::i18n::{
-    clean_cell, fmt_time_short, sparkline, t, AMBER, BG_PANEL, CYAN, MINT, MUTED, RED,
-};
+use crate::formatting::size;
+
+fn format_size(v: f64) -> String { size(Some(v)) }
+use crate::tui::render::{AMBER, BG, CURSOR_BG, CURSOR_FG, CYAN, MINT, MUTED, ODD_ROW, RED, SURFACE, TEXT};
 use crate::tui::state::{Modal, TuiApp};
 
-fn centered_rect(pct_x: u16, pct_y: u16, r: Rect) -> Rect {
-    let vert = Layout::default()
+fn t<'a>(zh: bool, zh_s: &'a str, en_s: &'a str) -> &'a str {
+    if zh { zh_s } else { en_s }
+}
+
+pub fn centered_rect(pct_x: u16, pct_y: u16, r: Rect) -> Rect {
+    let v = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Percentage((100 - pct_y) / 2),
@@ -28,280 +32,545 @@ fn centered_rect(pct_x: u16, pct_y: u16, r: Rect) -> Rect {
             Constraint::Percentage(pct_x),
             Constraint::Percentage((100 - pct_x) / 2),
         ])
-        .split(vert[1])[1]
+        .split(v[1])[1]
 }
 
-fn modal_block<'a>(title: impl Into<String>) -> Block<'a> {
+fn modal_block<'a>(title: String) -> Block<'a> {
     Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Plain)
+        .border_style(Style::default().fg(CYAN))
+        .style(Style::default().bg(BG).fg(TEXT))
         .title(Span::styled(
-            format!(" {} ", title.into()),
+            format!(" {title} "),
             Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
         ))
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(CYAN))
-        .style(Style::default().bg(BG_PANEL))
 }
 
-pub fn draw_modal(f: &mut Frame, app: &TuiApp, area: Rect) {
-    let lang = &app.settings.language;
-    match &app.modal {
+pub fn draw_modal(f: &mut Frame, app: &mut TuiApp, area: Rect) {
+    let zh = app.is_zh();
+    let modal = app.modal.clone();
+    match modal {
         Modal::None => {}
-        Modal::ProcessInspect { pid, info, status, .. } => {
-            let popup = centered_rect(76, 72, area);
+        Modal::Command(ref cmd) => {
+            let popup = centered_rect(76, 56, area);
             f.render_widget(Clear, popup);
-            let mut lines = vec![
-                Line::from(vec![
-                    Span::styled(format!("PID {pid}  "), Style::default().fg(CYAN).add_modifier(Modifier::BOLD)),
-                    Span::styled(info["name"].as_str().unwrap_or("?"), Style::default().fg(MINT)),
-                    Span::styled(format!("  user={}", info["user"].as_str().unwrap_or("?")), Style::default().fg(MUTED)),
-                ]),
-                Line::from(Span::styled(format!("Status: {}  Threads: {}  Nice: {}",
-                    info["status"].as_str().unwrap_or("?"),
-                    info["threads"].as_u64().unwrap_or(0),
-                    info["nice"].as_i64().map(|n| n.to_string()).unwrap_or_else(|| "—".into())), Style::default().fg(MUTED))),
-                Line::from(Span::styled(format!("CPU: {}  RSS: {}  Swap: {}",
-                    number(info["cpu"].as_f64(), "%", 1),
-                    size(info["memory"].as_f64()),
-                    size(info["swap"].as_f64())), Style::default().fg(MINT))),
-                Line::from(Span::styled(format!("Exe: {}", info["exe"].as_str().unwrap_or("—")), Style::default().fg(MUTED))),
-                Line::from(Span::styled(format!("Cwd: {}", info["cwd"].as_str().unwrap_or("—")), Style::default().fg(MUTED))),
-                Line::from(Span::styled(format!("Cmd: {}", info["command"].as_str().unwrap_or("—")), Style::default().fg(CYAN))),
-                Line::from(Span::styled(format!("Open files: {}  Connections: {}",
-                    info["open_files_count"].as_u64().unwrap_or(0),
-                    info["connections_count"].as_u64().unwrap_or(0)), Style::default().fg(MUTED))),
-                Line::from(""),
-                Line::from(Span::styled(
-                    t(lang, "[s] 暫停  [r] 恢復  [t] 結束(TERM)  [k] 強制(KILL)  [+/-] 調整 Nice  [Esc] 關閉",
-                        "[s] Suspend  [r] Resume  [t] Terminate  [k] Kill  [+/-] Renice  [Esc] Close"),
-                    Style::default().fg(AMBER),
-                )),
-            ];
-            if !status.is_empty() {
-                lines.push(Line::from(Span::styled(status.as_str(), Style::default().fg(MINT).add_modifier(Modifier::BOLD))));
+            let mut lines: Vec<Line> = Vec::new();
+            lines.push(Line::from(Span::styled(
+                t(zh, "完整指令", "Full command"),
+                Style::default().fg(MUTED),
+            )));
+            lines.push(Line::from(Span::styled(
+                cmd.command.clone(),
+                Style::default().fg(TEXT),
+            )));
+            if let Some(ref cwd) = cmd.cwd {
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    t(zh, "工作目錄", "Working directory"),
+                    Style::default().fg(MUTED),
+                )));
+                lines.push(Line::from(Span::styled(cwd.clone(), Style::default().fg(TEXT))));
             }
+            if let Some(ref script) = cmd.script {
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    t(zh, "腳本絕對路徑", "Absolute script path"),
+                    Style::default().fg(MUTED),
+                )));
+                lines.push(Line::from(Span::styled(script.clone(), Style::default().fg(CYAN))));
+            }
+            lines.push(Line::from(""));
+            let hint = if cmd.kill_pid.is_some() {
+                t(zh, "[K] 強制結束  [D] 診斷  [Esc] 返回", "[K] Kill  [D] Details  [Esc] Back")
+            } else {
+                t(zh, "[Esc] 返回", "[Esc] Back")
+            };
+            lines.push(Line::from(Span::styled(hint, Style::default().fg(AMBER))));
             f.render_widget(
-                Paragraph::new(lines).wrap(Wrap { trim: false }).block(modal_block(t(lang, "程序詳情與控制", "Process Details & Control"))),
+                Paragraph::new(lines)
+                    .block(modal_block(cmd.title.clone()))
+                    .wrap(Wrap { trim: false }),
                 popup,
             );
         }
-        Modal::KillConfirm { pid, name, force, .. } => {
+        Modal::KillConfirm { pid, ref name, force, .. } => {
             let popup = centered_rect(54, 28, area);
             f.render_widget(Clear, popup);
-            let sig = if *force { "SIGKILL" } else { "SIGTERM" };
-            let lines = vec![
+            let title = if force {
+                t(zh, "強制結束程序", "Force Kill Process")
+            } else {
+                t(zh, "終止程序", "Terminate Process")
+            };
+            let body = vec![
+                Line::from(""),
                 Line::from(Span::styled(
-                    format!("{} PID {pid} ({name}) [{sig}]?", t(lang, "確定要終止程序", "Terminate process")),
+                    format!(
+                        " {} PID {pid} ({name})?",
+                        t(zh, "確定要強制結束", "Confirm kill")
+                    ),
                     Style::default().fg(RED).add_modifier(Modifier::BOLD),
                 )),
                 Line::from(""),
                 Line::from(Span::styled(
-                    t(lang, "[y / Enter] 確認    [n / Esc] 取消", "[y / Enter] Confirm    [n / Esc] Cancel"),
+                    format!(" {}", t(zh, "[Y / Enter] 確認結束    [N / Esc] 取消", "[Y / Enter] Confirm    [N / Esc] Cancel")),
                     Style::default().fg(AMBER),
                 )),
             ];
-            f.render_widget(Paragraph::new(lines).block(modal_block(t(lang, "確認終止", "Confirm Kill"))), popup);
+            f.render_widget(
+                Paragraph::new(body)
+                    .block(
+                        Block::default()
+                            .borders(Borders::ALL)
+                            .border_style(Style::default().fg(RED))
+                            .style(Style::default().bg(BG).fg(TEXT))
+                            .title(Span::styled(format!(" {title} "), Style::default().fg(RED).add_modifier(Modifier::BOLD))),
+                    )
+                    .wrap(Wrap { trim: false }),
+                popup,
+            );
         }
-        Modal::DiskUsage(d) => {
-            let popup = centered_rect(80, 78, area);
+        Modal::ProcessInspect { pid, ref info, ref status, .. } => {
+            let popup = centered_rect(80, 76, area);
             f.render_widget(Clear, popup);
-            let mut lines = vec![Line::from(Span::styled(
-                format!("{}  (Enter: {} | Backspace: {} | Esc: {})",
-                    d.current.display(), t(lang, "進入目錄", "Open"), t(lang, "上一層", "Parent"), t(lang, "關閉", "Close")),
-                Style::default().fg(AMBER),
-            ))];
-            if d.scanning {
-                lines.push(Line::from(Span::styled(t(lang, "掃描磁碟空間中...", "Scanning disk usage..."), Style::default().fg(CYAN))));
-            } else if let Some(ref e) = d.error {
-                lines.push(Line::from(Span::styled(e.as_str(), Style::default().fg(RED))));
-            } else {
-                let total_sz: u64 = d.entries.iter().filter_map(|e| e.size).sum::<u64>().max(1);
-                for (idx, ent) in d.entries.iter().take(24).enumerate() {
-                    let kind = if ent.directory { "📁" } else { "📄" };
-                    let name = ent.path.file_name().and_then(|n| n.to_str()).unwrap_or("?");
-                    let sz = ent.size.map(|v| v as f64);
-                    let pct = ent.size.map(|v| (v as f64 / total_sz as f64) * 100.0).unwrap_or(0.0);
-                    let st = if idx == d.selected {
-                        Style::default().bg(Color::Rgb(40, 62, 84)).fg(MINT).add_modifier(Modifier::BOLD)
-                    } else { Style::default().fg(MUTED) };
-                    lines.push(Line::from(Span::styled(
-                        format!("{:>10}  {:5.1}%  {kind} {}", size(sz), pct, clean_cell(name, 48)),
-                        st,
+            let mut lines = vec![
+                Line::from(vec![
+                    Span::styled("PID: ", Style::default().fg(MUTED)),
+                    Span::styled(format!("{pid}"), Style::default().fg(CYAN).add_modifier(Modifier::BOLD)),
+                    Span::raw("   "),
+                    Span::styled(t(zh, "名稱: ", "Name: "), Style::default().fg(MUTED)),
+                    Span::styled(info["name"].as_str().unwrap_or("—").to_string(), Style::default().fg(TEXT)),
+                    Span::raw("   "),
+                    Span::styled(t(zh, "使用者: ", "User: "), Style::default().fg(MUTED)),
+                    Span::styled(info["user"].as_str().unwrap_or("—").to_string(), Style::default().fg(TEXT)),
+                    Span::raw("   "),
+                    Span::styled(t(zh, "狀態: ", "Status: "), Style::default().fg(MUTED)),
+                    Span::styled(info["status"].as_str().unwrap_or("—").to_string(), Style::default().fg(MINT)),
+                ]),
+                Line::from(format!(
+                    "PPID: {}  Threads: {}  Nice: {}  RSS: {}  Swap: {}",
+                    info["ppid"].as_u64().unwrap_or(0),
+                    info["threads"].as_u64().unwrap_or(0),
+                    info["nice"].as_i64().unwrap_or(0),
+                    format_size(info["memory"].as_u64().unwrap_or(0) as f64),
+                    format_size(info["swap"].as_u64().unwrap_or(0) as f64),
+                )),
+                Line::from(format!("CWD: {}", info["cwd"].as_str().unwrap_or("—"))),
+                Line::from(format!("EXE: {}", info["exe"].as_str().unwrap_or("—"))),
+                Line::from(format!("CMD: {}", info["command"].as_str().unwrap_or("—"))),
+                Line::from(""),
+            ];
+            if let Some(files) = info["open_files"].as_array() {
+                lines.push(Line::from(Span::styled(
+                    format!("{} ({}):", t(zh, "開啟檔案", "Open files"), files.len()),
+                    Style::default().fg(CYAN),
+                )));
+                for fpath in files.iter().take(6) {
+                    lines.push(Line::from(format!("  {}", fpath.as_str().unwrap_or(""))));
+                }
+            }
+            if let Some(conns) = info["connections"].as_array() {
+                lines.push(Line::from(Span::styled(
+                    format!("{} ({}):", t(zh, "網路連線", "Connections"), conns.len()),
+                    Style::default().fg(CYAN),
+                )));
+                for c in conns.iter().take(6) {
+                    lines.push(Line::from(format!(
+                        "  {} {} -> {} ({})",
+                        c["type"].as_str().unwrap_or(""),
+                        c["laddr"].as_str().unwrap_or(""),
+                        c["raddr"].as_str().unwrap_or(""),
+                        c["status"].as_str().unwrap_or("")
                     )));
                 }
             }
-            f.render_widget(Paragraph::new(lines).block(modal_block(t(lang, "磁碟空間分析", "Disk Usage Analyzer"))), popup);
-        }
-        Modal::Swap(s) => draw_swap_modal(f, lang, s, area),
-        Modal::History(h) => draw_history_modal(f, lang, h, area),
-        Modal::Alerts(a) => draw_alerts_modal(f, lang, a, area),
-        Modal::Settings(s) => draw_settings_modal(f, lang, s, area),
-        Modal::Tools { selected } => draw_tools_modal(f, lang, *selected, area),
-        Modal::Help => draw_help_modal(f, lang, area),
-    }
-}
-
-use crate::tui::state::{AlertsModalState, HistoryModalState, SettingsModalState, SwapModalState};
-
-fn draw_swap_modal(f: &mut Frame, lang: &str, s: &SwapModalState, area: Rect) {
-    let popup = centered_rect(68, 56, area);
-    f.render_widget(Clear, popup);
-    let mut lines = Vec::new();
-    if s.devices.is_empty() {
-        lines.push(Line::from(Span::styled(t(lang, "未偵測到作用中的 Swap 裝置", "No active swap devices"), Style::default().fg(MUTED))));
-    } else {
-        for dev in &s.devices {
+            lines.push(Line::from(""));
+            if !status.is_empty() {
+                lines.push(Line::from(Span::styled(status.clone(), Style::default().fg(AMBER))));
+            }
             lines.push(Line::from(Span::styled(
-                format!("{} ({})  {} / {}", dev.name, dev.kind, size(Some(dev.used as f64)), size(Some(dev.total as f64))),
-                Style::default().fg(MINT),
+                t(
+                    zh,
+                    "[t] 終止  [k] 強制結束  [p] 暫停  [r] 恢復  [+]/[-] Nice  [Esc] 返回",
+                    "[t] Terminate  [k] Kill  [p] Suspend  [r] Resume  [+]/[-] Nice  [Esc] Back",
+                ),
+                Style::default().fg(AMBER),
             )));
+            f.render_widget(
+                Paragraph::new(lines)
+                    .block(modal_block(format!("{} (PID {pid})", t(zh, "程序診斷與控制", "Process Details"))))
+                    .wrap(Wrap { trim: true }),
+                popup,
+            );
+        }
+        Modal::DiskUsage(ref d) => {
+            let popup = centered_rect(80, 76, area);
+            f.render_widget(Clear, popup);
+            let title = format!(
+                "{}: {} {}",
+                t(zh, "磁碟容量掃描", "Disk Usage"),
+                d.current.display(),
+                if d.scanning { t(zh, "(掃描中…)", "(Scanning…)") } else { "" }
+            );
+            let blk = modal_block(title);
+            let inner = blk.inner(popup);
+            f.render_widget(blk, popup);
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(3), Constraint::Length(1)])
+                .split(inner);
+
+            if let Some(ref err) = d.error {
+                f.render_widget(Paragraph::new(err.clone()).style(Style::default().fg(RED)), chunks[0]);
+            } else if d.scanning && d.entries.is_empty() {
+                f.render_widget(
+                    Paragraph::new(t(zh, " 正在掃描目錄…", " Scanning directory…")).style(Style::default().fg(AMBER)),
+                    chunks[0],
+                );
+            } else {
+                let total_sz: u64 = d.entries.iter().filter_map(|e| e.size).sum::<u64>().max(1);
+                let sel = d.selected.min(d.entries.len().saturating_sub(1));
+                let rows: Vec<Row> = d
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .map(|(i, e)| {
+                        let sz = e.size.unwrap_or(0);
+                        let pct = (sz as f64 / total_sz as f64) * 100.0;
+                        let kind = if e.directory { "DIR" } else { "FILE" };
+                        let bg = if i == sel { CURSOR_BG } else if i % 2 == 1 { ODD_ROW } else { BG };
+                        let fg = if i == sel { CURSOR_FG } else { TEXT };
+                        Row::new(vec![
+                            kind.to_string(),
+                            format_size(sz as f64),
+                            format!("{pct:5.1}%"),
+                            e.path.file_name().and_then(|n| n.to_str()).map(|s| s.to_string()).unwrap_or_else(|| e.path.display().to_string()),
+                        ])
+                        .style(Style::default().bg(bg).fg(fg))
+                    })
+                    .collect();
+                let table = Table::new(
+                    rows,
+                    [
+                        Constraint::Length(5),
+                        Constraint::Length(12),
+                        Constraint::Length(8),
+                        Constraint::Min(12),
+                    ],
+                )
+                .header(
+                    Row::new(vec![
+                        t(zh, "類型", "Type"),
+                        t(zh, "大小", "Size"),
+                        "%",
+                        t(zh, "名稱", "Name"),
+                    ])
+                    .style(Style::default().bg(SURFACE).fg(MUTED).add_modifier(Modifier::BOLD)),
+                )
+                .style(Style::default().bg(BG).fg(TEXT));
+                f.render_widget(table, chunks[0]);
+            }
+            f.render_widget(
+                Paragraph::new(Span::styled(
+                    format!(" {}", t(zh, "[Enter] 進入目錄  [Backspace] 上一層  [r] 重新掃描  [Esc] 返回", "[Enter] Open  [Backspace] Parent  [r] Rescan  [Esc] Back")),
+                    Style::default().fg(AMBER),
+                )),
+                chunks[1],
+            );
+        }
+        Modal::Swap(ref sw) => {
+            let popup = centered_rect(76, 68, area);
+            f.render_widget(Clear, popup);
+            let mut lines = vec![Line::from(Span::styled(
+                t(zh, "Swap 裝置清單：", "Swap Devices:"),
+                Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+            ))];
+            if sw.devices.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    t(zh, "  (無啟用的 Swap 裝置)", "  (No active swap devices)"),
+                    Style::default().fg(MUTED),
+                )));
+            } else {
+                for dev in &sw.devices {
+                    lines.push(Line::from(format!(
+                        "  {} ({})  {} / {}  prio={}",
+                        dev.name,
+                        dev.kind,
+                        format_size(dev.used as f64),
+                        format_size(dev.total as f64),
+                        dev.priority.map(|p| p.to_string()).unwrap_or_else(|| "—".into())
+                    )));
+                }
+            }
+            lines.push(Line::from(""));
+            if let Some(ref snap) = app.snapshot {
+                let mut procs = snap["processes"].as_array().cloned().unwrap_or_default();
+                procs.sort_by(|a, b| b["swap"].as_u64().unwrap_or(0).cmp(&a["swap"].as_u64().unwrap_or(0)));
+                lines.push(Line::from(Span::styled(
+                    t(zh, "Swap 佔用最高程序：", "Top Swap Processes:"),
+                    Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+                )));
+                for p in procs.iter().filter(|p| p["swap"].as_u64().unwrap_or(0) > 0).take(8) {
+                    lines.push(Line::from(format!(
+                        "  {:>7}  {:>10}  {}",
+                        p["pid"].as_u64().unwrap_or(0),
+                        format_size(p["swap"].as_u64().unwrap_or(0) as f64),
+                        p["name"].as_str().unwrap_or("")
+                    )));
+                }
+            }
+            lines.push(Line::from(""));
+            if !sw.status.is_empty() {
+                lines.push(Line::from(Span::styled(sw.status.clone(), Style::default().fg(MINT))));
+            }
+            if let Some(ref e) = sw.error {
+                lines.push(Line::from(Span::styled(format!("Error: {e}"), Style::default().fg(RED))));
+            }
+            let hint = if sw.confirm {
+                t(zh, "確定清除 Swap (swapoff/swapon)？ [Y] 確認  [N] 取消", "Confirm clear swap? [Y] Yes  [N] No")
+            } else if sw.can_clear {
+                t(zh, "[c] 清除 Swap  [r] 重新整理  [Esc] 返回", "[c] Clear Swap  [r] Refresh  [Esc] Back")
+            } else {
+                t(zh, "可用記憶體不足以安全清除 Swap  [r] 重新整理  [Esc] 返回", "Insufficient free RAM to safely clear swap  [r] Refresh  [Esc] Back")
+            };
+            lines.push(Line::from(Span::styled(hint, Style::default().fg(AMBER))));
+            f.render_widget(
+                Paragraph::new(lines)
+                    .block(modal_block(t(zh, "Swap 明細", "Swap Details").into()))
+                    .wrap(Wrap { trim: false }),
+                popup,
+            );
+        }
+        Modal::History(ref h) => {
+            let popup = centered_rect(82, 74, area);
+            f.render_widget(Clear, popup);
+            let wlabels = ["1h", "6h", "24h", "7d"];
+            let title = format!("{} [{}]", t(zh, "歷史回看", "History"), wlabels[h.window_idx.min(3)]);
+            let blk = modal_block(title);
+            let inner = blk.inner(popup);
+            f.render_widget(blk, popup);
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(4), Constraint::Length(2)])
+                .split(inner);
+
+            let sel = h.selected.min(h.points.len().saturating_sub(1));
+            let rows: Vec<Row> = h
+                .points
+                .iter()
+                .enumerate()
+                .rev()
+                .take(chunks[0].height.saturating_sub(1) as usize)
+                .map(|(i, p)| {
+                    let bg = if i == sel { CURSOR_BG } else if i % 2 == 1 { ODD_ROW } else { BG };
+                    let fg = if i == sel { CURSOR_FG } else { TEXT };
+                    Row::new(vec![
+                        format!("{:.0}", p["timestamp"].as_f64().unwrap_or(0.0)),
+                        format!("{:.1}%", p["cpu_percent"].as_f64().unwrap_or(0.0)),
+                        format!("{:.1}%", p["memory_percent"].as_f64().unwrap_or(0.0)),
+                        format!("{:.1}%", p["swap_percent"].as_f64().unwrap_or(0.0)),
+                        format!("{:.1}%", p["gpu_max_util"].as_f64().unwrap_or(0.0)),
+                        format!("{:.1}°C", p["gpu_max_temp"].as_f64().unwrap_or(0.0)),
+                    ])
+                    .style(Style::default().bg(bg).fg(fg))
+                })
+                .collect();
+            let table = Table::new(
+                rows,
+                [
+                    Constraint::Length(14),
+                    Constraint::Length(9),
+                    Constraint::Length(9),
+                    Constraint::Length(9),
+                    Constraint::Length(9),
+                    Constraint::Min(9),
+                ],
+            )
+            .header(
+                Row::new(vec!["Timestamp", "CPU%", "RAM%", "Swap%", "GPU%", "GPU°C"])
+                    .style(Style::default().bg(SURFACE).fg(MUTED).add_modifier(Modifier::BOLD)),
+            )
+            .style(Style::default().bg(BG).fg(TEXT));
+            f.render_widget(table, chunks[0]);
+            f.render_widget(
+                Paragraph::new(Span::styled(
+                    format!(" {}", t(zh, "[1]1h [2]6h [3]24h [4]7d  [↑/↓] 選擇  [Esc] 返回", "[1]1h [2]6h [3]24h [4]7d  [↑/↓] Select  [Esc] Back")),
+                    Style::default().fg(AMBER),
+                )),
+                chunks[1],
+            );
+        }
+        Modal::Alerts(ref a) => {
+            let popup = centered_rect(82, 72, area);
+            f.render_widget(Clear, popup);
+            let title = format!(
+                "{} ({})",
+                t(zh, "警報事件", "Alert Events"),
+                if a.active_only { t(zh, "進行中", "Active") } else { t(zh, "全部", "All") }
+            );
+            let blk = modal_block(title);
+            let inner = blk.inner(popup);
+            f.render_widget(blk, popup);
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(4), Constraint::Length(2)])
+                .split(inner);
+
+            let sel = a.selected.min(a.events.len().saturating_sub(1));
+            let rows: Vec<Row> = a
+                .events
+                .iter()
+                .enumerate()
+                .map(|(i, e)| {
+                    let bg = if i == sel { CURSOR_BG } else if i % 2 == 1 { ODD_ROW } else { BG };
+                    let fg = if i == sel { CURSOR_FG } else { TEXT };
+                    Row::new(vec![
+                        e["id"].as_i64().unwrap_or(0).to_string(),
+                        e["host_id"].as_str().unwrap_or("local").to_string(),
+                        e["kind"].as_str().unwrap_or("").to_string(),
+                        e["status"].as_str().unwrap_or("").to_string(),
+                        format!("{:.1}", e["value"].as_f64().unwrap_or(0.0)),
+                        e["message"].as_str().unwrap_or("").to_string(),
+                    ])
+                    .style(Style::default().bg(bg).fg(fg))
+                })
+                .collect();
+            let table = Table::new(
+                rows,
+                [
+                    Constraint::Length(5),
+                    Constraint::Length(12),
+                    Constraint::Length(16),
+                    Constraint::Length(10),
+                    Constraint::Length(8),
+                    Constraint::Min(14),
+                ],
+            )
+            .header(
+                Row::new(vec!["ID", "Host", "Kind", "Status", "Val", "Message"])
+                    .style(Style::default().bg(SURFACE).fg(MUTED).add_modifier(Modifier::BOLD)),
+            )
+            .style(Style::default().bg(BG).fg(TEXT));
+            f.render_widget(table, chunks[0]);
+            f.render_widget(
+                Paragraph::new(Span::styled(
+                    format!(
+                        " {}  {}",
+                        t(zh, "[f] 切換全部/進行中  [Enter] 確認警報  [Esc] 返回", "[f] Toggle Active/All  [Enter] Acknowledge  [Esc] Back"),
+                        a.status
+                    ),
+                    Style::default().fg(AMBER),
+                )),
+                chunks[1],
+            );
+        }
+        Modal::Settings(ref st) => {
+            let popup = centered_rect(72, 74, area);
+            f.render_widget(Clear, popup);
+            let blk = modal_block(t(zh, "設定", "Settings").into());
+            let inner = blk.inner(popup);
+            f.render_widget(blk, popup);
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(4), Constraint::Length(2)])
+                .split(inner);
+
+            let rows: Vec<Row> = st
+                .fields
+                .iter()
+                .enumerate()
+                .map(|(i, (k, v))| {
+                    let val = if i == st.selected && st.editing {
+                        format!("{}▌", st.edit_buf)
+                    } else {
+                        v.clone()
+                    };
+                    let bg = if i == st.selected { CURSOR_BG } else if i % 2 == 1 { ODD_ROW } else { BG };
+                    let fg = if i == st.selected { CURSOR_FG } else { TEXT };
+                    Row::new(vec![k.to_string(), val]).style(Style::default().bg(bg).fg(fg))
+                })
+                .collect();
+            let table = Table::new(rows, [Constraint::Length(24), Constraint::Min(16)])
+                .header(
+                    Row::new(vec![t(zh, "設定項", "Setting"), t(zh, "數值", "Value")])
+                        .style(Style::default().bg(SURFACE).fg(MUTED).add_modifier(Modifier::BOLD)),
+                )
+                .style(Style::default().bg(BG).fg(TEXT));
+            f.render_widget(table, chunks[0]);
+            f.render_widget(
+                Paragraph::new(Span::styled(
+                    format!(
+                        " {}  {}",
+                        t(zh, "[Enter] 編輯/套用  [s] 儲存  [Esc] 返回", "[Enter] Edit/Apply  [s] Save  [Esc] Back"),
+                        st.status
+                    ),
+                    Style::default().fg(AMBER),
+                )),
+                chunks[1],
+            );
+        }
+        Modal::Tools { selected } => {
+            let popup = centered_rect(44, 48, area);
+            f.render_widget(Clear, popup);
+            let blk = modal_block(t(zh, "工具", "Tools").into());
+            let inner = blk.inner(popup);
+            f.render_widget(blk, popup);
+            let items: [&str; 8] = if zh {
+                [
+                    "D  程序診斷與控制",
+                    "T  切換程序樹 / 清單",
+                    "V  Swap 明細與清除",
+                    "H  歷史回看",
+                    "A  警報事件",
+                    "S  設定",
+                    "W  網頁儀表板與多主機",
+                    "?  快捷鍵說明",
+                ]
+            } else {
+                [
+                    "D  Process details & controls",
+                    "T  Toggle Process Tree / List",
+                    "V  Swap details & clear",
+                    "H  History viewer",
+                    "A  Alert events",
+                    "S  Settings",
+                    "W  Web dashboard & hosts",
+                    "?  Keyboard shortcuts",
+                ]
+            };
+            let mut lines = Vec::new();
+            for (i, label) in items.iter().enumerate() {
+                let ry = inner.y + i as u16;
+                if ry < inner.y + inner.height {
+                    app.hits.modal_items.push((Rect::new(inner.x, ry, inner.width, 1), i));
+                }
+                let style = if i == selected {
+                    Style::default().fg(CURSOR_FG).bg(CURSOR_BG).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(TEXT).bg(BG)
+                };
+                lines.push(Line::from(Span::styled(format!("  {label}  "), style)));
+            }
+            f.render_widget(Paragraph::new(lines).style(Style::default().bg(BG)), inner);
+        }
+        Modal::Help => {
+            let popup = centered_rect(64, 68, area);
+            f.render_widget(Clear, popup);
+            let text = if zh {
+                "1–6    切換頁面\n/      搜尋程序、PID、使用者或指令\nEnter  完整指令 / 磁碟目錄掃描\nD      程序診斷與控制\nT      程序樹 / 清單\nV      Swap 明細\nH      歷史回看\nA      警報事件\nS      設定\nW      網頁與多主機\nSpace  暫停畫面（持續記錄）\nB      CPU 核心依使用率 / 編號排序\nU      CPU 核心僅顯示 >1%\nC / M  CPU / 記憶體排序\nK      強制結束選取的程序\nL      English / 繁體中文\nF2     工具選單\nEsc    返回 / 清除搜尋\nQ / Ctrl+C / 右鍵  離開"
+            } else {
+                "1–6    Switch page\n/      Search name, PID, user or command\nEnter  Full command / Disk usage scan\nD      Process details and controls\nT      Process tree / list\nV      Swap details\nH      History\nA      Alerts\nS      Settings\nW      Web dashboard and hosts\nSpace  Pause display (recording continues)\nB      Sort CPU cores by usage / ID\nU      Show busy cores >1% only\nC / M  Sort by CPU / memory\nK      Kill selected process\nL      繁體中文 / English\nF2     Tools menu\nEsc    Back / clear search\nQ / Ctrl+C / right-click  Quit"
+            };
+            let lines: Vec<Line> = text
+                .lines()
+                .map(|l| Line::from(Span::styled(format!(" {l}"), Style::default().fg(TEXT))))
+                .collect();
+            f.render_widget(
+                Paragraph::new(lines)
+                    .block(modal_block(t(zh, "快捷鍵", "Shortcuts").into()))
+                    .wrap(Wrap { trim: false }),
+                popup,
+            );
         }
     }
-    lines.push(Line::from(""));
-    if s.confirm {
-        lines.push(Line::from(Span::styled(
-            t(lang, "確定要執行 swapoff -a && swapon -a？ [y] 確認  [n] 取消", "Confirm swap clear (swapoff/swapon)? [y] Yes  [n] No"),
-            Style::default().fg(RED).add_modifier(Modifier::BOLD),
-        )));
-    } else if s.can_clear {
-        lines.push(Line::from(Span::styled(
-            t(lang, "記憶體充裕，可安全清理 Swap。按 [c] 清理  [Esc] 關閉", "RAM margin OK. Press [c] to clear swap, [Esc] to close"),
-            Style::default().fg(AMBER),
-        )));
-    } else {
-        lines.push(Line::from(Span::styled(
-            t(lang, "無需清理或可用記憶體不足。按 [Esc] 關閉", "No swap to clear or insufficient RAM margin. [Esc] Close"),
-            Style::default().fg(MUTED),
-        )));
-    }
-    if !s.status.is_empty() { lines.push(Line::from(Span::styled(s.status.as_str(), Style::default().fg(CYAN)))); }
-    if let Some(ref e) = s.error { lines.push(Line::from(Span::styled(e.as_str(), Style::default().fg(RED)))); }
-    f.render_widget(Paragraph::new(lines).block(modal_block("Swap")), popup);
-}
-
-fn draw_history_modal(f: &mut Frame, lang: &str, h: &HistoryModalState, area: Rect) {
-    let popup = centered_rect(82, 76, area);
-    f.render_widget(Clear, popup);
-    let wins = ["1h", "6h", "24h", "7d"];
-    let cpu_pts: Vec<f64> = h.points.iter().map(|p| p["cpu"].as_f64().unwrap_or(0.0)).collect();
-    let mem_pts: Vec<f64> = h.points.iter().map(|p| p["memory"].as_f64().unwrap_or(0.0)).collect();
-    let sp_w = popup.width.saturating_sub(14) as usize;
-    let mut lines = vec![
-        Line::from(Span::styled(
-            format!("Window: [{}]  (1/2/3/4: 1h/6h/24h/7d | ↑↓ select | Enter inspect | Esc close)", wins[h.window_idx.min(3)]),
-            Style::default().fg(AMBER),
-        )),
-        Line::from(vec![Span::styled("CPU: ", Style::default().fg(CYAN)), Span::styled(sparkline(&cpu_pts, sp_w, Some(100.0)), Style::default().fg(CYAN))]),
-        Line::from(vec![Span::styled("MEM: ", Style::default().fg(MINT)), Span::styled(sparkline(&mem_pts, sp_w, Some(100.0)), Style::default().fg(MINT))]),
-        Line::from(""),
-    ];
-    let start = h.selected.saturating_sub(8);
-    for (i, p) in h.points.iter().enumerate().skip(start).take(12) {
-        let st = if i == h.selected { Style::default().bg(Color::Rgb(40, 62, 84)).fg(MINT) } else { Style::default().fg(MUTED) };
-        lines.push(Line::from(Span::styled(
-            format!("{}  CPU {:>5} (max {:>5})  MEM {:>5}  GPU {:>5}",
-                fmt_time_short(p["timestamp"].as_f64().unwrap_or(0.0)),
-                number(p["cpu"].as_f64(), "%", 1), number(p["cpu_max"].as_f64(), "%", 1),
-                number(p["memory"].as_f64(), "%", 1), number(p["gpu"].as_f64(), "%", 1)),
-            st,
-        )));
-    }
-    if let Some(ref snap) = h.peak_snapshot {
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            format!("Peak Snapshot: CPU {}  MEM {}  Top: {}",
-                number(snap["cpu"]["percent"].as_f64(), "%", 1),
-                number(snap["memory"]["percent"].as_f64(), "%", 1),
-                snap["processes"][0]["name"].as_str().unwrap_or("—")),
-            Style::default().fg(CYAN),
-        )));
-    }
-    f.render_widget(Paragraph::new(lines).block(modal_block(t(lang, "歷史紀錄 (SQLite)", "History (SQLite)"))), popup);
-}
-
-fn draw_alerts_modal(f: &mut Frame, lang: &str, a: &AlertsModalState, area: Rect) {
-    let popup = centered_rect(82, 74, area);
-    f.render_widget(Clear, popup);
-    let mut lines = vec![Line::from(Span::styled(
-        format!("Filter: {}  ([f] toggle | [a/Enter] acknowledge | [Esc] close)", if a.active_only { "Active" } else { "All" }),
-        Style::default().fg(AMBER),
-    ))];
-    if a.events.is_empty() {
-        lines.push(Line::from(Span::styled(t(lang, "目前無警報事件", "No alert events"), Style::default().fg(MUTED))));
-    } else {
-        for (i, ev) in a.events.iter().take(18).enumerate() {
-            let st = if i == a.selected { Style::default().bg(Color::Rgb(40, 62, 84)).fg(MINT) } else { Style::default().fg(MUTED) };
-            let ack = if ev["acknowledged"].as_bool().unwrap_or(false) { "✓" } else { " " };
-            lines.push(Line::from(Span::styled(
-                format!("[{ack}] #{} [{}] {}  {}  peak={}",
-                    ev["id"].as_i64().unwrap_or(0),
-                    ev["status"].as_str().unwrap_or("?"),
-                    ev["rule"].as_str().unwrap_or("?"),
-                    fmt_time_short(ev["started_at"].as_f64().unwrap_or(0.0)),
-                    number(ev["peak_value"].as_f64(), "", 1)),
-                st,
-            )));
-        }
-    }
-    if !a.status.is_empty() { lines.push(Line::from(Span::styled(a.status.as_str(), Style::default().fg(CYAN)))); }
-    f.render_widget(Paragraph::new(lines).block(modal_block(t(lang, "警報事件", "Alert Events"))), popup);
-}
-
-fn draw_settings_modal(f: &mut Frame, lang: &str, s: &SettingsModalState, area: Rect) {
-    let popup = centered_rect(76, 74, area);
-    f.render_widget(Clear, popup);
-    let mut lines = vec![Line::from(Span::styled(
-        t(lang, "↑↓ 選擇 | Enter 編輯 | [s] 儲存 | [t] 測試 Webhook | Esc 關閉",
-            "↑↓ Select | Enter Edit | [s] Save | [t] Test Webhook | Esc Close"),
-        Style::default().fg(AMBER),
-    ))];
-    for (i, (k, v)) in s.fields.iter().enumerate() {
-        let val = if i == s.selected && s.editing { format!("{}_", s.edit_buf) } else { v.clone() };
-        let st = if i == s.selected { Style::default().bg(Color::Rgb(40, 62, 84)).fg(MINT).add_modifier(Modifier::BOLD) } else { Style::default().fg(MUTED) };
-        lines.push(Line::from(Span::styled(format!("{k:<28} = {val}"), st)));
-    }
-    if !s.status.is_empty() {
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(s.status.as_str(), Style::default().fg(CYAN))));
-    }
-    f.render_widget(Paragraph::new(lines).block(modal_block(t(lang, "設定", "Settings"))), popup);
-}
-
-fn draw_tools_modal(f: &mut Frame, lang: &str, selected: usize, area: Rect) {
-    let popup = centered_rect(48, 42, area);
-    f.render_widget(Clear, popup);
-    let items = [
-        t(lang, "歷史紀錄 (h)", "History (h)"),
-        t(lang, "警報事件 (a)", "Alerts & Events (a)"),
-        t(lang, "Swap 管理與清理 (w)", "Swap Manager (w)"),
-        t(lang, "磁碟空間分析 (d)", "Disk Usage Analyzer (d)"),
-        t(lang, "系統設定與 Webhook (g)", "Settings & Webhooks (g)"),
-        t(lang, "切換語言 zh-TW / en (l)", "Toggle Language (l)"),
-    ];
-    let lines: Vec<Line> = items.iter().enumerate().map(|(i, label)| {
-        let st = if i == selected { Style::default().bg(Color::Rgb(40, 62, 84)).fg(MINT).add_modifier(Modifier::BOLD) } else { Style::default().fg(MUTED) };
-        Line::from(Span::styled(format!("  {label}"), st))
-    }).collect();
-    f.render_widget(Paragraph::new(lines).block(modal_block(t(lang, "工具選單", "Tools"))), popup);
-}
-
-fn draw_help_modal(f: &mut Frame, lang: &str, area: Rect) {
-    let popup = centered_rect(74, 68, area);
-    f.render_widget(Clear, popup);
-    let lines = vec![
-        Line::from(Span::styled("Vital TUI — Keyboard & Mouse Shortcuts", Style::default().fg(CYAN).add_modifier(Modifier::BOLD))),
-        Line::from("  1 - 6        Switch tabs (Overview, CPU, Processes, GPU, Storage/Net, Hardware)"),
-        Line::from("  ↑ / ↓ / j/k  Navigate rows (mouse wheel & click also supported)"),
-        Line::from("  /            Filter processes  (Esc clears filter)"),
-        Line::from("  t            Toggle process Tree / Flat view"),
-        Line::from("  c/m/n/p/s    Sort processes by CPU / Memory / Net / PID / Swap"),
-        Line::from("  b            Toggle CPU core ordering (index vs busy)"),
-        Line::from("  Enter / i    Inspect selected process (Suspend/Resume/Term/Kill/Renice)"),
-        Line::from("  k / K        Terminate (SIGTERM) / Force Kill (SIGKILL) selected process"),
-        Line::from("  h / a / w    Open History / Alerts / Swap modal"),
-        Line::from("  d / g / o    Disk Usage Analyzer / Settings / Tools menu"),
-        Line::from("  [ / ]        Switch Fleet host (Local / SSH remote hosts)"),
-        Line::from("  l / Space    Toggle zh-TW/en language / Pause sampling"),
-        Line::from("  q / Ctrl+C   Quit Vital"),
-    ];
-    f.render_widget(Paragraph::new(lines).block(modal_block(t(lang, "說明", "Help"))), popup);
 }

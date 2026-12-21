@@ -188,24 +188,24 @@ fn test_tui_renders_all_pages_and_modals_without_panic() {
 
     for page in Page::ALL {
         app.page = page;
-        terminal.draw(|f| draw_ui(f, &app)).unwrap();
+        terminal.draw(|f| draw_ui(f, &mut app)).unwrap();
     }
 
     // Exercise modals
     app.open_process_inspect();
-    terminal.draw(|f| draw_ui(f, &app)).unwrap();
+    terminal.draw(|f| draw_ui(f, &mut app)).unwrap();
     app.open_swap_modal();
-    terminal.draw(|f| draw_ui(f, &app)).unwrap();
+    terminal.draw(|f| draw_ui(f, &mut app)).unwrap();
     app.open_history_modal();
-    terminal.draw(|f| draw_ui(f, &app)).unwrap();
+    terminal.draw(|f| draw_ui(f, &mut app)).unwrap();
     app.open_alerts_modal();
-    terminal.draw(|f| draw_ui(f, &app)).unwrap();
+    terminal.draw(|f| draw_ui(f, &mut app)).unwrap();
     app.open_settings_modal();
-    terminal.draw(|f| draw_ui(f, &app)).unwrap();
+    terminal.draw(|f| draw_ui(f, &mut app)).unwrap();
     app.modal = Modal::Tools { selected: 0 };
-    terminal.draw(|f| draw_ui(f, &app)).unwrap();
+    terminal.draw(|f| draw_ui(f, &mut app)).unwrap();
     app.modal = Modal::Help;
-    terminal.draw(|f| draw_ui(f, &app)).unwrap();
+    terminal.draw(|f| draw_ui(f, &mut app)).unwrap();
 
     ctrl.close();
 }
