@@ -18,6 +18,28 @@ _ATTRIBUTE_HEADER = struct.Struct("=HH")
 _PORTS = struct.Struct("!HH")
 _IPV4, _IPV6 = 0x0800, 0x86DD
 _TCP, _UDP = socket.IPPROTO_TCP, socket.IPPROTO_UDP
+_IPV4_MAPPED_PREFIX = b"\0" * 10 + b"\xff\xff"
+_IPV6_LOOPBACK = b"\0" * 15 + b"\x01"
+
+
+def _is_loopback_or_self(payload: bytes, width: int) -> bool:
+    local = payload[8:8 + width]
+    peer = payload[24:24 + width]
+    if width == 16:
+        if local.startswith(_IPV4_MAPPED_PREFIX):
+            local = local[12:]
+        if peer.startswith(_IPV4_MAPPED_PREFIX):
+            peer = peer[12:]
+    if local == peer:
+        return True
+    if len(local) == 4:
+        if local[0] == 127:
+            return True
+    elif local == _IPV6_LOOPBACK:
+        return True
+    if len(peer) == 4:
+        return peer[0] == 127
+    return peer == _IPV6_LOOPBACK
 
 
 def _dump_sockets(diag, family, protocol, *, tcp_info=False):
@@ -60,10 +82,7 @@ def _tcp_counters():
                 inode, = struct.unpack_from("=I", payload, 68)
                 if not inode:
                     continue
-                local, peer = (ip_address(payload[start:start + width]) for start in (8, 24))
-                local = getattr(local, "ipv4_mapped", None) or local
-                peer = getattr(peer, "ipv4_mapped", None) or peer
-                if local == peer or local.is_loopback or peer.is_loopback:
+                if _is_loopback_or_self(payload, width):
                     continue
                 offset = 72
                 while offset + 4 <= len(payload):
@@ -99,6 +118,25 @@ def _owners(inodes, pids):
         except (FileNotFoundError, ProcessLookupError, PermissionError):
             continue
     return owners
+
+
+def _resolve_owners(cache, needed, live_inodes, pids):
+    if cache:
+        for inode in tuple(cache):
+            if inode not in live_inodes:
+                del cache[inode]
+    if not needed:
+        return cache
+    live_pids = set(pids)
+    missing = [
+        inode for inode in needed
+        if inode not in cache or (cache[inode] is not None and cache[inode] not in live_pids)
+    ]
+    if missing:
+        resolved = _owners(missing, pids)
+        for inode in missing:
+            cache[inode] = resolved.get(inode)
+    return cache
 
 
 def _normalize(address):
@@ -210,6 +248,7 @@ class _PacketTraffic:
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._counts = {}
+        self._inode_owners = {}
         self._stamp = time.monotonic()
         self.reader = threading.Thread(target=self._run, name="network-packets", daemon=True)
         self.reader.start()
@@ -253,7 +292,7 @@ class _PacketTraffic:
             return {}, "無法讀取程序流量"
         matches = {flow: _flow_inode(flow, inodes) for flow in flows}
         used = {inode for inode in matches.values() if inode is not None}
-        owners = _owners(used, pids) if used else {}
+        owners = _resolve_owners(self._inode_owners, used, set(inodes.values()), pids)
         rates = {}
         for flow, (received, sent) in flows.items():
             pid = owners.get(matches[flow])
@@ -276,6 +315,7 @@ class LinuxProcessNetwork:
         except OSError:
             self._capture = None
         self._counters = {}
+        self._inode_owners = {}
         self._stamp = None
 
     @property
@@ -314,10 +354,12 @@ class LinuxProcessNetwork:
             delta = max(0, received - old_received), max(0, sent - old_sent)
             if any(delta):
                 active[key[0]] = delta
+        live_inodes = {inode for inode, _ in counters}
         if not active:
+            _resolve_owners(self._inode_owners, (), live_inodes, pids)
             return {}, ""
         rates = {}
-        owners = _owners(active, pids)
+        owners = _resolve_owners(self._inode_owners, active, live_inodes, pids)
         for inode, (received, sent) in active.items():
             pid = owners.get(inode)
             if pid is None:

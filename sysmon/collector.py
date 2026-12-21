@@ -201,6 +201,8 @@ class Collector:
         self._previous_swap = None
         self._previous_cores = {}
         self._previous_processes: dict[tuple, tuple[float, float]] = {}
+        self._process_meta: dict[tuple, tuple[str, str]] = {}
+        self._kthread_users: dict[tuple, str] = {}
         self._previous_disk: dict = {}
         self._previous_network: dict = {}
         self._disk_time: float | None = None
@@ -418,6 +420,10 @@ class Collector:
             rows, self._previous_processes = _windows.processes(self._previous_processes)
             return rows
         rows, current, users = [], {}, {}
+        previous_meta = getattr(self, "_process_meta", {})
+        previous_kthread_users = getattr(self, "_kthread_users", {})
+        next_meta: dict[tuple, tuple[str, str]] = {}
+        next_kthread_users: dict[tuple, str] = {}
         with os.scandir(psutil.PROCFS_PATH) as entries:
             for entry in entries:
                 if not entry.name.isdigit():
@@ -434,25 +440,40 @@ class Collector:
                     continue
                 except (FileNotFoundError, ProcessLookupError):
                     continue
+                cached_meta = None
+                cached_kthread_user = None
+                meta_key = None
+                raw_name = ""
                 try:
                     stat = _read_process_file(directory, "stat")
                     # comm can contain spaces, newlines and closing parentheses.
                     end = stat.rfind(b")") if stat else -1
                     fields = stat[end + 2:].split() if stat and end > 0 else []
                     valid_stat = len(fields) >= 21
-                    status = _read_process_file(directory, "status")
+                    # PF_KTHREAD with no address space has an empty cmdline and no VmRSS/VmSwap.
+                    kernel_thread = valid_stat and bool(int(fields[6]) & 0x00200000) and fields[20] == b"0"
+                    if valid_stat:
+                        raw_name = os.fsdecode(stat[stat.find(b"(") + 1:end])
+                        meta_key = (pid, int(fields[19]), raw_name)
+                    if kernel_thread and meta_key is not None:
+                        cached_kthread_user = previous_kthread_users.get(meta_key)
+                    status = None if cached_kthread_user is not None else _read_process_file(directory, "status")
                     if stat == b"" and not status:
                         continue
-                    # PF_KTHREAD with no address space has an empty cmdline.
-                    kernel_thread = valid_stat and int(fields[6]) & 0x00200000 and fields[20] == b"0"
-                    cmdline = None if kernel_thread else _read_process_file(directory, "cmdline")
+                    if kernel_thread:
+                        cmdline = None
+                    elif meta_key is not None and meta_key in previous_meta:
+                        cached_meta = previous_meta[meta_key]
+                        cmdline = None
+                    else:
+                        cmdline = _read_process_file(directory, "cmdline")
                 except (FileNotFoundError, ProcessLookupError):
                     continue
                 finally:
                     os.close(directory)
                 stamp = time.monotonic()
                 if valid_stat:
-                    row["name"] = os.fsdecode(stat[stat.find(b"(") + 1:end])
+                    row["name"] = raw_name
                     row["status"] = PROCESS_STATES.get(os.fsdecode(fields[0]), "?")
                     row["threads"] = int(fields[17])
                     row["ppid"] = int(fields[1])
@@ -463,7 +484,11 @@ class Collector:
                     if previous is not None and stamp > previous[0]:
                         row["cpu"] = max(0.0, (cpu_time - previous[1]) / (stamp - previous[0]) * 100)
                     current[identity] = stamp, cpu_time
-                if status is not None:
+                if cached_kthread_user is not None:
+                    row["memory"] = 0
+                    row["user"] = cached_kthread_user
+                    next_kthread_users[meta_key] = cached_kthread_user
+                elif status is not None:
                     # VmRSS matches statm, while stat's RSS may use approximate
                     # counters. Kernel threads and zombies have no VmRSS.
                     row["memory"] = 0
@@ -477,29 +502,39 @@ class Collector:
                             except KeyError:
                                 users[uid] = str(uid)
                         row["user"] = users[uid]
-                    start = status.find(b"\nVmRSS:")
-                    if start >= 0:
-                        end = status.find(b"\n", start + 1)
-                        row["memory"] = int(status[start + 7:end].split(None, 1)[0]) * 1024
-                    start = status.find(b"\nVmSwap:")
-                    if start >= 0:
-                        end = status.find(b"\n", start + 1)
-                        row["swap"] = int(status[start + 8:end].split(None, 1)[0]) * 1024
-                if cmdline:
-                    arguments = os.fsdecode(cmdline)
-                    separator = "\0" if arguments.endswith("\0") else " "
-                    arguments = arguments.removesuffix(separator)
-                    row["command"] = arguments.replace(separator, " ")
-                    if len(row["name"]) >= 15:
-                        # A program can rewrite argv into one space-separated title.
-                        delimiter = separator if separator in arguments else " "
-                        expanded = os.path.basename(arguments.partition(delimiter)[0])
-                        if expanded.startswith(row["name"]):
-                            row["name"] = expanded
+                    if kernel_thread and meta_key is not None:
+                        next_kthread_users[meta_key] = row["user"]
+                    else:
+                        start = status.find(b"\nVmRSS:")
+                        if start >= 0:
+                            end = status.find(b"\n", start + 1)
+                            row["memory"] = int(status[start + 7:end].split(None, 1)[0]) * 1024
+                        start = status.find(b"\nVmSwap:")
+                        if start >= 0:
+                            end = status.find(b"\n", start + 1)
+                            row["swap"] = int(status[start + 8:end].split(None, 1)[0]) * 1024
+                if cached_meta is not None:
+                    row["command"], row["name"] = cached_meta
+                    next_meta[meta_key] = cached_meta
+                elif cmdline is not None:
+                    if cmdline:
+                        arguments = os.fsdecode(cmdline)
+                        separator = "\0" if arguments.endswith("\0") else " "
+                        arguments = arguments.removesuffix(separator)
+                        row["command"] = arguments.replace(separator, " ")
+                        if len(row["name"]) >= 15:
+                            # A program can rewrite argv into one space-separated title.
+                            delimiter = separator if separator in arguments else " "
+                            expanded = os.path.basename(arguments.partition(delimiter)[0])
+                            if expanded.startswith(row["name"]):
+                                row["name"] = expanded
+                    if meta_key is not None:
+                        next_meta[meta_key] = (row["command"], row["name"])
                 rows.append(row)
         self._previous_processes = current
+        self._process_meta = next_meta
+        self._kthread_users = next_kthread_users
         return rows
-
     @staticmethod
     def _disks() -> list[dict]:
         rows, seen = [], set()

@@ -512,5 +512,78 @@ class CollectorTests(unittest.TestCase):
             self.assertEqual(pids[102]["memory"], 4096)
 
 
+    @linux_only
+    def test_process_cmdline_and_kthread_status_cache_and_invalidate(self):
+        from sysmon.collector import _read_process_file
+
+        collector = Collector.__new__(Collector)
+        collector._boot_time = 1000.0
+        collector._previous_processes = {}
+        collector._clock_ticks = 100
+        with tempfile.TemporaryDirectory(prefix="vital-cache-") as temporary:
+            root = Path(temporary)
+            user_dir = root / "101"
+            user_dir.mkdir()
+            u_fields = ["0"] * 22
+            u_fields[0], u_fields[17], u_fields[19], u_fields[20] = "S", "1", "200", "4096"
+            (user_dir / "stat").write_text(f"101 (worker) {' '.join(u_fields)}\n")
+            (user_dir / "status").write_text("Name:\tworker\nUid:\t1000\t1000\t1000\t1000\nVmRSS:\t16 kB\n")
+            (user_dir / "cmdline").write_bytes(b"worker\0--run\0")
+
+            kt_dir = root / "102"
+            kt_dir.mkdir()
+            k_fields = ["0"] * 22
+            k_fields[0], k_fields[6], k_fields[17], k_fields[19] = "S", str(0x00200000), "1", "10"
+            (kt_dir / "stat").write_text(f"102 (kworker) {' '.join(k_fields)}\n")
+            (kt_dir / "status").write_text("Name:\tkworker\nUid:\t0\t0\t0\t0\n")
+
+            reads = []
+            def tracking_read(descriptor, name):
+                reads.append(name)
+                return _read_process_file(descriptor, name)
+
+            with patch("sysmon.collector.psutil.PROCFS_PATH", temporary), \
+                    patch("sysmon.collector.pwd.getpwuid", side_effect=KeyError), \
+                    patch("sysmon.collector._read_process_file", side_effect=tracking_read):
+                first = {r["pid"]: r for r in collector._processes()}
+                self.assertEqual(first[101]["command"], "worker --run")
+                self.assertEqual(first[102]["user"], "0")
+                reads.clear()
+
+                # Second tick: user cmdline and kthread status should both be served from cache.
+                second = {r["pid"]: r for r in collector._processes()}
+                self.assertEqual(second[101]["command"], "worker --run")
+                self.assertEqual(second[102]["user"], "0")
+                self.assertNotIn("cmdline", reads)
+                self.assertEqual(reads.count("status"), 1)
+
+                # Changing comm (execve) must invalidate the cmdline cache.
+                (user_dir / "stat").write_text(f"101 (worker2) {' '.join(u_fields)}\n")
+                (user_dir / "cmdline").write_bytes(b"worker2\0--new\0")
+                reads.clear()
+                third = {r["pid"]: r for r in collector._processes()}
+                self.assertEqual(third[101]["command"], "worker2 --new")
+                self.assertIn("cmdline", reads)
+
+    @linux_only
+    def test_linux_network_owner_cache_reuses_prunes_and_rescans_dead_pid(self):
+        from sysmon import _linux_network
+
+        cache = {}
+        with patch("sysmon._linux_network._owners", return_value={1001: 42, 1002: None}) as scan:
+            _linux_network._resolve_owners(cache, {1001, 1002}, {1001, 1002, 1003}, [42, 99])
+            self.assertEqual(scan.call_count, 1)
+            self.assertEqual(cache, {1001: 42, 1002: None})
+
+            # Same active inodes & live owner PID: zero /proc/fd scans.
+            _linux_network._resolve_owners(cache, {1001, 1002}, {1001, 1002}, [42, 99])
+            self.assertEqual(scan.call_count, 1)
+
+            # Closed socket inode is pruned; dead owner PID triggers rescan.
+            scan.return_value = {1001: 99}
+            _linux_network._resolve_owners(cache, {1001}, {1001}, [99])
+            self.assertEqual(scan.call_count, 2)
+            self.assertEqual(cache, {1001: 99})
+
 if __name__ == "__main__":
     unittest.main()
