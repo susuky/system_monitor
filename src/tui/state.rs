@@ -143,6 +143,13 @@ pub struct CommandModalState {
     pub kill_pid: Option<u32>,
     pub kill_create_time: Option<f64>,
     pub kill_name: Option<String>,
+    pub scroll: u16,
+    pub status: String,
+    pub sel_anchor: Option<(usize, usize)>,
+    pub sel_end: Option<(usize, usize)>,
+    pub selecting: bool,
+    pub wrapped_lines: Vec<String>,
+    pub text_area: Rect,
 }
 
 #[derive(Debug, Clone)]
@@ -590,6 +597,13 @@ impl TuiApp {
             kill_pid: if allow_kill { Some(pid) } else { None },
             kill_create_time: if allow_kill { create_time } else { None },
             kill_name: if allow_kill { Some(name) } else { None },
+            scroll: 0,
+            status: String::new(),
+            sel_anchor: None,
+            sel_end: None,
+            selecting: false,
+            wrapped_lines: Vec::new(),
+            text_area: Rect::default(),
         });
     }
 

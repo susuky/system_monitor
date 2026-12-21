@@ -175,6 +175,51 @@ fn display_width(s: &str) -> u16 {
         .sum()
 }
 
+fn wrap_command_lines(text: &str, width: usize) -> Vec<String> {
+    let w = width.max(1);
+    let mut out = Vec::new();
+    for raw_line in text.split('\n') {
+        if raw_line.is_empty() {
+            out.push(String::new());
+            continue;
+        }
+        let mut cur = String::new();
+        let mut cur_w = 0usize;
+        for ch in raw_line.chars() {
+            let cw = if ch.is_ascii() { 1 } else { 2 };
+            if cur_w + cw > w && !cur.is_empty() {
+                out.push(cur);
+                cur = String::new();
+                cur_w = 0;
+            }
+            cur.push(ch);
+            cur_w += cw;
+        }
+        if !cur.is_empty() {
+            out.push(cur);
+        }
+    }
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    out
+}
+
+pub fn normalize_cmd_selection(
+    anchor: Option<(usize, usize)>,
+    end: Option<(usize, usize)>,
+) -> Option<((usize, usize), (usize, usize))> {
+    let (a, b) = (anchor?, end?);
+    if a == b {
+        return None;
+    }
+    if a <= b {
+        Some((a, b))
+    } else {
+        Some((b, a))
+    }
+}
+
 fn pad_inner(r: Rect) -> Rect {
     if r.width > 2 {
         Rect::new(r.x + 1, r.y, r.width - 2, r.height)
@@ -189,25 +234,70 @@ pub fn draw_modal(f: &mut Frame, app: &mut TuiApp, area: Rect) {
     match modal {
         Modal::None => {}
         Modal::Command(ref cmd) => {
-            let popup = fixed_dialog_rect(area, 96, 16);
+            let popup = fixed_dialog_rect(area, 96, 18);
             f.render_widget(Clear, popup);
             let blk = modal_block(cmd.title.clone());
             let inner = pad_inner(blk.inner(popup));
             f.render_widget(blk, popup);
+            let has_status = !cmd.status.is_empty();
             let chunks = Layout::default()
                 .direction(Direction::Vertical)
-                .constraints([Constraint::Min(3), Constraint::Length(1)])
+                .constraints([
+                    Constraint::Min(3),
+                    Constraint::Length(if has_status { 1 } else { 0 }),
+                    Constraint::Length(1),
+                ])
                 .split(inner);
+
+            let wrap_w = (chunks[0].width as usize).max(12);
+            let wrapped = wrap_command_lines(&cmd.command, wrap_w);
+            let norm_sel = normalize_cmd_selection(cmd.sel_anchor, cmd.sel_end);
 
             let mut lines: Vec<Line> = Vec::new();
             lines.push(Line::from(Span::styled(
                 t(zh, "完整指令", "Full command"),
                 Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
             )));
-            lines.push(Line::from(Span::styled(
-                cmd.command.clone(),
-                Style::default().fg(TEXT),
-            )));
+
+            let cmd_start_y = chunks[0].y + 1;
+            let visible_cmd_rows = chunks[0].height.saturating_sub(1);
+            let text_area = Rect::new(chunks[0].x, cmd_start_y, chunks[0].width, visible_cmd_rows);
+
+            for (li, wline) in wrapped.iter().enumerate() {
+                if let Some(((sl, sc), (el, ec))) = norm_sel {
+                    if li >= sl && li <= el {
+                        let chars: Vec<char> = wline.chars().collect();
+                        let len = chars.len();
+                        let a = if li == sl { sc.min(len) } else { 0 };
+                        let b = if li == el { ec.min(len) } else { len };
+                        let mut spans = Vec::new();
+                        if a > 0 {
+                            spans.push(Span::styled(
+                                chars[..a].iter().collect::<String>(),
+                                Style::default().fg(TEXT),
+                            ));
+                        }
+                        if b > a {
+                            spans.push(Span::styled(
+                                chars[a..b].iter().collect::<String>(),
+                                Style::default().bg(CYAN).fg(BG),
+                            ));
+                        }
+                        if b < len {
+                            spans.push(Span::styled(
+                                chars[b..].iter().collect::<String>(),
+                                Style::default().fg(TEXT),
+                            ));
+                        }
+                        lines.push(Line::from(spans));
+                        continue;
+                    }
+                }
+                lines.push(Line::from(Span::styled(
+                    wline.clone(),
+                    Style::default().fg(TEXT),
+                )));
+            }
             if let Some(ref cwd) = cmd.cwd {
                 lines.push(Line::from(""));
                 lines.push(Line::from(vec![
@@ -221,12 +311,33 @@ pub fn draw_modal(f: &mut Frame, app: &mut TuiApp, area: Rect) {
                     Span::styled(script.clone(), Style::default().fg(MINT)),
                 ]));
             }
-            f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), chunks[0]);
-            let mut footer_items = vec![("Esc", t(zh, "返回", "Back"), "close")];
-            if cmd.kill_pid.is_some() {
-                footer_items.push(("K", t(zh, "終止程序", "Terminate"), "cmd_kill"));
+
+            let max_scroll = lines.len().saturating_sub(chunks[0].height as usize) as u16;
+            let eff_scroll = cmd.scroll.min(max_scroll);
+            if let Modal::Command(ref mut cm) = app.modal {
+                cm.wrapped_lines = wrapped;
+                cm.text_area = text_area;
+                cm.scroll = eff_scroll;
             }
-            render_modal_footer(f, app, chunks[1], &footer_items);
+
+            f.render_widget(
+                Paragraph::new(lines).scroll((eff_scroll, 0)),
+                chunks[0],
+            );
+            if has_status {
+                f.render_widget(
+                    Paragraph::new(cmd.status.clone()).style(Style::default().fg(MINT)),
+                    chunks[1],
+                );
+            }
+            let mut footer_items = vec![
+                ("Esc", t(zh, "返回", "Back"), "close"),
+                ("Ctrl+C", t(zh, "複製", "Copy"), "cmd_copy"),
+            ];
+            if cmd.kill_pid.is_some() {
+                footer_items.push(("K", t(zh, "強制結束", "Kill"), "cmd_kill"));
+            }
+            render_modal_footer(f, app, chunks[2], &footer_items);
         }
         Modal::KillConfirm {
             pid,

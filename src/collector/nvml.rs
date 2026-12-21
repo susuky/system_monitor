@@ -351,16 +351,20 @@ impl NvmlClient {
             let Ok(f) = self.lib.get::<unsafe extern "C" fn(NvmlDevice, *mut NvmlProcessUtilizationSample, *mut c_uint, c_ulonglong) -> NvmlReturn>(b"nvmlDeviceGetProcessUtilization\0") else {
                 return Vec::new();
             };
-            let mut count: c_uint = 0;
-            let rc = f(handle, std::ptr::null_mut(), &mut count, last_seen_us);
-            if rc != NVML_ERROR_INSUFFICIENT_SIZE || count == 0 {
-                return Vec::new();
-            }
-            let mut buf = vec![NvmlProcessUtilizationSample::default(); (count as usize) + 8];
+            let mut buf = vec![NvmlProcessUtilizationSample::default(); 64];
             let mut cap = buf.len() as c_uint;
-            if f(handle, buf.as_mut_ptr(), &mut cap, last_seen_us) == NVML_SUCCESS {
+            let rc = f(handle, buf.as_mut_ptr(), &mut cap, last_seen_us);
+            if rc == NVML_SUCCESS {
                 buf.truncate(cap as usize);
                 return buf;
+            }
+            if rc == NVML_ERROR_INSUFFICIENT_SIZE && cap > 0 {
+                buf.resize((cap as usize) + 16, NvmlProcessUtilizationSample::default());
+                let mut cap2 = buf.len() as c_uint;
+                if f(handle, buf.as_mut_ptr(), &mut cap2, last_seen_us) == NVML_SUCCESS {
+                    buf.truncate(cap2 as usize);
+                    return buf;
+                }
             }
         }
         Vec::new()

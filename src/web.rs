@@ -177,6 +177,12 @@ impl MonitorController {
 
     fn collect_loop(self: Arc<Self>) {
         let mut collector = Collector::new(self.demo_gpus);
+        // Prime CPU/process/disk/network baselines so the very first published snapshot has live deltas
+        let _ = collector.sample();
+        let prime_deadline = Instant::now() + Duration::from_millis(120);
+        while !self.stop.load(Ordering::SeqCst) && Instant::now() < prime_deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
         while !self.stop.load(Ordering::SeqCst) {
             let started = Instant::now();
             let updated_settings = {

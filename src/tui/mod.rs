@@ -61,18 +61,23 @@ pub fn run_tui(settings: Settings, demo_gpus: usize) -> Result<(), String> {
             .map_err(|e| format!("Draw error: {e}"))?;
 
         let is_scanning = matches!(app.modal, Modal::DiskUsage(ref d) if d.scanning) || app.swap_clear_running;
-        let tick_ms = if is_scanning {
+        let tick_ms = if app.snapshot.is_none() {
+            50
+        } else if is_scanning {
             150
         } else {
             (app.settings.interval * 1000.0).clamp(250.0, 1000.0) as u64
         };
         let timeout = Duration::from_millis(tick_ms).saturating_sub(last_tick.elapsed());
-        if event::poll(timeout).map_err(|e| format!("Event poll error: {e}"))? {
-            match event::read().map_err(|e| format!("Event read error: {e}"))? {
-                Event::Key(key) if key.kind == KeyEventKind::Press => handle_key(&mut app, key),
-                Event::Mouse(mouse) => handle_mouse(&mut app, mouse),
-                _ => {}
-            }
+        match event::poll(timeout) {
+            Ok(true) => match event::read() {
+                Ok(Event::Key(key)) if key.kind == KeyEventKind::Press => handle_key(&mut app, key),
+                Ok(Event::Mouse(mouse)) => handle_mouse(&mut app, mouse),
+                Ok(_) => {}
+                Err(_) => break,
+            },
+            Ok(false) => {}
+            Err(_) => break,
         }
         if last_tick.elapsed() >= Duration::from_millis(tick_ms) {
             app.refresh();
@@ -109,25 +114,62 @@ fn handle_mouse(app: &mut TuiApp, mouse: MouseEvent) {
         return;
     }
 
-    // Modal mouse interactions (ALL 10 modals: footer buttons, dialog buttons, table rows)
+    // Modal mouse interactions (ALL 10 modals: footer buttons, dialog buttons, table rows, CommandScreen drag-select)
     if !matches!(app.modal, Modal::None) {
-        if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
-            let btns = app.hits.modal_buttons.clone();
-            for (r, action_id) in btns {
-                if hit(r, col, row) {
-                    handle_modal_button(app, action_id);
-                    return;
-                }
-            }
-            let rows = app.hits.modal_rows.clone();
-            for (r, idx) in rows {
-                if hit(r, col, row) {
-                    handle_modal_row_click(app, idx);
-                    return;
-                }
-            }
-        }
         match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                let btns = app.hits.modal_buttons.clone();
+                for (r, action_id) in btns {
+                    if hit(r, col, row) {
+                        handle_modal_button(app, action_id);
+                        return;
+                    }
+                }
+                let rows = app.hits.modal_rows.clone();
+                for (r, idx) in rows {
+                    if hit(r, col, row) {
+                        handle_modal_row_click(app, idx);
+                        return;
+                    }
+                }
+                if let Modal::Command(ref mut cm) = app.modal {
+                    if hit(cm.text_area, col, row) {
+                        if let Some(pos) = map_cmd_mouse(cm, col, row) {
+                            cm.sel_anchor = Some(pos);
+                            cm.sel_end = Some(pos);
+                            cm.selecting = true;
+                            cm.status.clear();
+                        }
+                    } else {
+                        cm.sel_anchor = None;
+                        cm.sel_end = None;
+                        cm.selecting = false;
+                    }
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if let Modal::Command(ref mut cm) = app.modal {
+                    if cm.selecting {
+                        if let Some(pos) = map_cmd_mouse(cm, col, row) {
+                            cm.sel_end = Some(pos);
+                        }
+                    }
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                if let Modal::Command(ref mut cm) = app.modal {
+                    if cm.selecting {
+                        if let Some(pos) = map_cmd_mouse(cm, col, row) {
+                            cm.sel_end = Some(pos);
+                        }
+                        cm.selecting = false;
+                        if cm.sel_anchor == cm.sel_end {
+                            cm.sel_anchor = None;
+                            cm.sel_end = None;
+                        }
+                    }
+                }
+            }
             MouseEventKind::ScrollDown => handle_modal_scroll(app, 1),
             MouseEventKind::ScrollUp => handle_modal_scroll(app, -1),
             _ => {}
@@ -341,6 +383,13 @@ fn handle_mouse(app: &mut TuiApp, mouse: MouseEvent) {
 
 fn handle_modal_scroll(app: &mut TuiApp, delta: isize) {
     match app.modal {
+        Modal::Command(ref mut cm) => {
+            if delta > 0 {
+                cm.scroll = cm.scroll.saturating_add(delta as u16);
+            } else {
+                cm.scroll = cm.scroll.saturating_sub((-delta) as u16);
+            }
+        }
         Modal::Swap(_) => {
             let max = swap_process_count(app).saturating_sub(1);
             if let Modal::Swap(ref mut sw) = app.modal {
@@ -413,6 +462,10 @@ fn close_modal(app: &mut TuiApp) {
 
 fn handle_key(app: &mut TuiApp, key: KeyEvent) {
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+        if matches!(app.modal, Modal::Command(_)) {
+            copy_command_modal(app);
+            return;
+        }
         if !app.swap_clear_running {
             app.should_quit = true;
         }
@@ -569,13 +622,42 @@ fn handle_modal_key(app: &mut TuiApp, key: KeyEvent) {
         Modal::None => {}
         Modal::Command(ref cmd) => match key.code {
             KeyCode::Char('k') | KeyCode::Char('K') => {
-                if cmd.kill_pid.is_some() {
-                    app.open_kill_confirm(true);
+                if let (Some(pid), Some(ct), Some(ref name)) = (
+                    cmd.kill_pid,
+                    cmd.kill_create_time,
+                    &cmd.kill_name,
+                ) {
+                    app.modal = Modal::KillConfirm {
+                        pid,
+                        create_time: ct,
+                        name: name.clone(),
+                        force: true,
+                    };
                 }
             }
             KeyCode::Char('d') | KeyCode::Char('D') => {
                 app.modal = Modal::None;
                 app.open_process_inspect();
+            }
+            KeyCode::Up => {
+                if let Modal::Command(ref mut cm) = app.modal {
+                    cm.scroll = cm.scroll.saturating_sub(1);
+                }
+            }
+            KeyCode::Down => {
+                if let Modal::Command(ref mut cm) = app.modal {
+                    cm.scroll = cm.scroll.saturating_add(1);
+                }
+            }
+            KeyCode::PageUp => {
+                if let Modal::Command(ref mut cm) = app.modal {
+                    cm.scroll = cm.scroll.saturating_sub(8);
+                }
+            }
+            KeyCode::PageDown => {
+                if let Modal::Command(ref mut cm) = app.modal {
+                    cm.scroll = cm.scroll.saturating_add(8);
+                }
             }
             KeyCode::Enter => app.modal = Modal::None,
             _ => {}
@@ -840,6 +922,13 @@ fn open_selected_swap_command(app: &mut TuiApp) {
             kill_pid: Some(pid),
             kill_create_time: Some(ct),
             kill_name: Some(name),
+            scroll: 0,
+            status: String::new(),
+            sel_anchor: None,
+            sel_end: None,
+            selecting: false,
+            wrapped_lines: Vec::new(),
+            text_area: ratatui::layout::Rect::default(),
         });
     }
 }
@@ -847,6 +936,7 @@ fn open_selected_swap_command(app: &mut TuiApp) {
 fn handle_modal_button(app: &mut TuiApp, action_id: &'static str) {
     match action_id {
         "close" | "kill_cancel" | "settings_cancel" => close_modal(app),
+        "cmd_copy" => copy_command_modal(app),
         "cmd_kill" => {
             if let Modal::Command(ref c) = app.modal.clone() {
                 if let (Some(pid), Some(ct), Some(ref name)) = (c.kill_pid, c.kill_create_time, &c.kill_name) {
@@ -1043,4 +1133,139 @@ fn update_history_window(app: &mut TuiApp, idx: usize) {
         app.load_history_points(&mut h);
         app.modal = Modal::History(h);
     }
+}
+
+
+fn map_cmd_mouse(
+    cm: &crate::tui::state::CommandModalState,
+    col: u16,
+    row: u16,
+) -> Option<(usize, usize)> {
+    if cm.wrapped_lines.is_empty() || cm.text_area.width == 0 || cm.text_area.height == 0 {
+        return None;
+    }
+    let rel_y = row.saturating_sub(cm.text_area.y) as usize;
+    // The header line ("Full command") is line 0 of the Paragraph; wrapped command starts at line 1.
+    // With scroll=S, row at text_area.y corresponds to wrapped line index S.
+    let line_idx = (cm.scroll as usize + rel_y).min(cm.wrapped_lines.len().saturating_sub(1));
+    let rel_x = col.saturating_sub(cm.text_area.x) as usize;
+    let line = &cm.wrapped_lines[line_idx];
+    let mut acc_w = 0usize;
+    let mut char_col = 0usize;
+    for ch in line.chars() {
+        let cw = if ch.is_ascii() { 1 } else { 2 };
+        if acc_w + cw > rel_x {
+            break;
+        }
+        acc_w += cw;
+        char_col += 1;
+    }
+    Some((line_idx, char_col))
+}
+
+fn extract_selected_command_text(cm: &crate::tui::state::CommandModalState) -> Option<String> {
+    let ((sl, sc), (el, ec)) = modals::normalize_cmd_selection(cm.sel_anchor, cm.sel_end)?;
+    if sl >= cm.wrapped_lines.len() {
+        return None;
+    }
+    let end_l = el.min(cm.wrapped_lines.len().saturating_sub(1));
+    let mut out = String::new();
+    for li in sl..=end_l {
+        let chars: Vec<char> = cm.wrapped_lines[li].chars().collect();
+        let len = chars.len();
+        let a = if li == sl { sc.min(len) } else { 0 };
+        let b = if li == end_l { ec.min(len) } else { len };
+        if b > a {
+            out.extend(&chars[a..b]);
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
+    let mut i = 0;
+    while i < bytes.len() {
+        let b0 = bytes[i] as u32;
+        let b1 = if i + 1 < bytes.len() { bytes[i + 1] as u32 } else { 0 };
+        let b2 = if i + 2 < bytes.len() { bytes[i + 2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        if i + 1 < bytes.len() {
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if i + 2 < bytes.len() {
+            out.push(TABLE[(n & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        i += 3;
+    }
+    out
+}
+
+fn write_clipboard(text: &str) {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    // 1. Always emit OSC 52 so copy works seamlessly over SSH / Windows Terminal / iTerm2 / Kitty / tmux
+    let b64 = base64_encode(text.as_bytes());
+    let osc = if std::env::var_os("TMUX").is_some() {
+        format!("\x1bPtmux;\x1b\x1b]52;c;{b64}\x07\x1b\\\x1b]52;c;{b64}\x07")
+    } else {
+        format!("\x1b]52;c;{b64}\x07")
+    };
+    let mut out = io::stdout();
+    let _ = out.write_all(osc.as_bytes());
+    let _ = out.flush();
+
+    // 2. Also attempt native clipboard utilities if available (Wayland / X11 / macOS)
+    let candidates: &[(&str, &[&str])] = &[
+        ("wl-copy", &[]),
+        ("xclip", &["-selection", "clipboard"]),
+        ("xsel", &["--clipboard", "--input"]),
+        ("pbcopy", &[]),
+    ];
+    for (bin, args) in candidates {
+        if let Ok(mut child) = Command::new(bin)
+            .args(*args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            let _ = child.wait();
+            break;
+        }
+    }
+}
+
+fn copy_command_modal(app: &mut TuiApp) {
+    let zh = app.is_zh();
+    let text = if let Modal::Command(ref cm) = app.modal {
+        extract_selected_command_text(cm).unwrap_or_else(|| cm.command.clone())
+    } else {
+        return;
+    };
+    write_clipboard(&text);
+    let msg = if zh {
+        "已複製到剪貼簿".to_string()
+    } else {
+        "Copied to clipboard".to_string()
+    };
+    if let Modal::Command(ref mut cm) = app.modal {
+        cm.status = msg.clone();
+    }
+    app.banner_msg = msg;
 }

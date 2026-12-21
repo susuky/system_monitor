@@ -1186,9 +1186,23 @@ impl Collector {
                 let power_lim = nvml.power_limit_watts(handle);
                 let fan = nvml.fan_speed(handle).map(|v| v as f64);
 
-                let mut util_map: HashMap<u32, u32> = HashMap::new();
-                for u in nvml.process_utilization(handle, 0) {
-                    util_map.insert(u.pid, u.sm_util);
+                let now_us = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_micros() as u64)
+                    .unwrap_or(0);
+                let oldest_us = now_us.saturating_sub(2_000_000);
+                let mut util_map: HashMap<u32, (u64, u32)> = HashMap::new();
+                for u in nvml.process_utilization(handle, oldest_us) {
+                    if u.sm_util <= 100 {
+                        util_map
+                            .entry(u.pid)
+                            .and_modify(|prev| {
+                                if u.timestamp >= prev.0 {
+                                    *prev = (u.timestamp, u.sm_util);
+                                }
+                            })
+                            .or_insert((u.timestamp, u.sm_util));
+                    }
                 }
                 let mut seen_pids: HashMap<u32, (Option<u64>, &'static str)> = HashMap::new();
                 if let Some(list) = nvml.running_processes(handle, true) {
@@ -1204,15 +1218,31 @@ impl Collector {
                 }
                 let mut gpu_procs = Vec::new();
                 for (pid, (vram, kind)) in seen_pids {
-                    let pname = process_map.get(&pid)
+                    let pinfo = process_map.get(&pid);
+                    let pname = pinfo
                         .and_then(|v| v.get("name")).and_then(|v| v.as_str()).map(|s| s.to_string())
                         .or_else(|| nvml.process_name(pid))
                         .unwrap_or_else(|| format!("pid {pid}"));
-                    let puser = process_map.get(&pid)
+                    let puser = pinfo
                         .and_then(|v| v.get("user")).and_then(|v| v.as_str()).unwrap_or("");
+                    let pcmd = pinfo
+                        .and_then(|v| v.get("command")).and_then(|v| v.as_str()).unwrap_or(&pname);
+                    let cpu_pct = pinfo.and_then(|v| v.get("cpu")).and_then(|v| v.as_f64());
+                    let host_mem = pinfo.and_then(|v| v.get("memory")).and_then(|v| v.as_u64());
+                    let mem_pct = pinfo.and_then(|v| v.get("memory_percent")).and_then(|v| v.as_f64());
+                    let create_time = pinfo.and_then(|v| v.get("create_time")).and_then(|v| v.as_f64());
+                    let sm_util = util_map.get(&pid).map(|&(_, sm)| sm as f64);
                     gpu_procs.push(json!({
                         "pid": pid, "name": pname, "user": puser,
-                        "memory": vram, "gpu_util": util_map.get(&pid).copied(), "type": kind,
+                        "memory": vram,
+                        "gpu_utilization": sm_util,
+                        "gpu_util": sm_util,
+                        "cpu_percent": cpu_pct,
+                        "host_memory": host_mem,
+                        "memory_percent": mem_pct,
+                        "command": pcmd,
+                        "create_time": create_time,
+                        "type": kind,
                     }));
                 }
                 gpu_procs.sort_by(|a, b| b["memory"].as_u64().unwrap_or(0).cmp(&a["memory"].as_u64().unwrap_or(0)));
