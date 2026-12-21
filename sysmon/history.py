@@ -408,7 +408,7 @@ class MonitoringSession:
             if not self.settings["alerts_enabled"]:
                 return []
             events = self.alerts.host_status(host_id, True)
-            events += self.alerts.evaluate(snapshot, host_id)
+            events += self.alerts.evaluate(snapshot, host_id, restore=False)
             if self.settings["history_enabled"] and (events or self.alerts.sample_required):
                 # Preserve the exact sample a user will open from an event, even between scheduled records.
                 self.store.record(snapshot, host_id)

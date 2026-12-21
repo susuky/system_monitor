@@ -184,22 +184,24 @@ class Fleet:
         self._on_sample, self._on_status = on_sample, on_status
         self._hosts: dict[str, RemoteHost] = {}
         self._lock = threading.RLock()
+        self._configure_lock = threading.Lock()
 
     def configure(self, hosts: list[dict]) -> None:
         validated = [validate_host(host) for host in hosts]
         if len({host["id"] for host in validated}) != len(validated):
             raise ValueError("Host IDs must be unique")
         wanted = {host["id"]: host for host in validated}
-        with self._lock:
-            removed = [self._hosts.pop(identity) for identity, worker in list(self._hosts.items())
-                       if identity not in wanted or worker.host != wanted[identity]]
-        for worker in removed:
-            worker.stop()
-        with self._lock:
-            for identity, host in wanted.items():
-                if identity not in self._hosts:
-                    self._hosts[identity] = RemoteHost(host, self._on_sample, self._on_status)
-                    self._hosts[identity].start()
+        with self._configure_lock:
+            with self._lock:
+                removed = [self._hosts.pop(identity) for identity, worker in list(self._hosts.items())
+                           if identity not in wanted or worker.host != wanted[identity]]
+            for worker in removed:
+                worker.stop()
+            with self._lock:
+                for identity, host in wanted.items():
+                    if identity not in self._hosts:
+                        self._hosts[identity] = RemoteHost(host, self._on_sample, self._on_status)
+                        self._hosts[identity].start()
 
     def states(self) -> list[dict]:
         with self._lock:
@@ -212,7 +214,8 @@ class Fleet:
             worker.check_stale()
 
     def close(self) -> None:
-        with self._lock:
-            workers, self._hosts = list(self._hosts.values()), {}
-        for worker in workers:
-            worker.stop()
+        with self._configure_lock:
+            with self._lock:
+                workers, self._hosts = list(self._hosts.values()), {}
+            for worker in workers:
+                worker.stop()

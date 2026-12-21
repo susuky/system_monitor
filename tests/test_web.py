@@ -633,6 +633,44 @@ class WebTests(unittest.TestCase):
         code, _, _ = self.request("/api/snapshot?host=missing")
         self.assertEqual(code, 404)
 
+    def test_https_same_host_origin_is_allowed(self):
+        host_header = f"127.0.0.1:{self.server.server_port}"
+        code, _, data = self.request(
+            "/api/settings",
+            data={"language": "en"},
+            headers={"Origin": f"https://{host_header}"},
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(data["language"], "en")
+
+    def test_non_loopback_blocks_remote_admin_unless_opted_in(self):
+        import http.client
+        def call_server(allow_remote: bool, client_ip: str, path: str, body: dict) -> int:
+            srv = make_server(self.controller, "0.0.0.0", 0, allow_remote_settings=allow_remote)
+            orig_init = srv.RequestHandlerClass.__init__
+            def wrapped_init(handler, request, client_address, server):
+                return orig_init(handler, request, (client_ip, client_address[1]), server)
+            srv.RequestHandlerClass.__init__ = wrapped_init
+            thread = threading.Thread(target=srv.serve_forever, daemon=True)
+            thread.start()
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=5)
+                payload = json.dumps(body).encode("utf-8")
+                conn.request("POST", path, body=payload, headers={"Content-Type": "application/json"})
+                response = conn.getresponse()
+                response.read()
+                conn.close()
+                return response.status
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                thread.join(timeout=5)
+
+        self.assertEqual(call_server(False, "192.0.2.10", "/api/settings", {"language": "en"}), 403)
+        self.assertEqual(call_server(False, "192.0.2.10", "/api/notifications/test", {}), 403)
+        self.assertEqual(call_server(False, "127.0.0.1", "/api/settings", {"language": "en"}), 200)
+        self.assertEqual(call_server(True, "192.0.2.10", "/api/settings", {"language": "zh-TW"}), 200)
+
 
 if __name__ == "__main__":
     unittest.main()

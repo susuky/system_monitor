@@ -61,12 +61,12 @@ class _ArgumentParser(argparse.ArgumentParser):
 
 
 def _interval(value: str, language: str = DEFAULT_LANGUAGE) -> float:
-    message = _text(language, "間隔必須是至少 0.2 秒的有限數字", "interval must be a finite number of at least 0.2 seconds")
+    message = _text(language, "間隔必須是介於 0.2 與 3600 秒之間的有限數字", "interval must be a finite number between 0.2 and 3600 seconds")
     try:
         number = float(value)
     except ValueError:
         raise argparse.ArgumentTypeError(message) from None
-    if not math.isfinite(number) or number < 0.2:
+    if not math.isfinite(number) or not 0.2 <= number <= 3600:
         raise argparse.ArgumentTypeError(message)
     return number
 
@@ -110,6 +110,10 @@ def _parser(language: str = DEFAULT_LANGUAGE) -> argparse.ArgumentParser:
     mode.add_argument("--record", action="store_true", help=t("背景終端持續記錄歷史與警報", "record history and alerts without a dashboard"))
     parser.add_argument("--host", help=t("網頁監聽位址（預設 127.0.0.1）", "web listen address (default: 127.0.0.1)"))
     parser.add_argument("--port", type=int, help=t("網頁連接埠（預設 8765）", "web port (default: 8765)"))
+    parser.add_argument(
+        "--allow-remote-settings", action="store_true",
+        help=t("監聽非本機位址時允許遠端修改設定與測試通知", "allow remote settings and webhook changes on non-loopback addresses"),
+    )
     parser.add_argument(
         "--json", action="store_true",
         help=t("輸出 JSON；搭配 --samples 時每行一筆", "print JSON; one line per sample with --samples"),
@@ -338,6 +342,8 @@ def main(argv: list[str] | None = None) -> int:
             parser.error(_text(language, "連接埠必須介於 1 與 65535", "port must be between 1 and 65535"))
         if (args.host is not None or args.port is not None) and not args.web:
             parser.error(_text(language, "--host 與 --port 需搭配 --web", "--host and --port require --web"))
+        if args.allow_remote_settings and not args.web:
+            parser.error(_text(language, "--allow-remote-settings 需搭配 --web", "--allow-remote-settings requires --web"))
         if args.json and (args.web or args.record):
             parser.error(_text(language, "--json 無法搭配 --web 或 --record", "--json is not allowed with --web or --record"))
     except SettingsError as error:
@@ -355,7 +361,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.web:
             from .web import run_server
             run_server(host=args.host or "127.0.0.1", port=args.port or settings["web_port"],
-                       settings=settings, demo_gpus=args.demo_gpus)
+                       settings=settings, demo_gpus=args.demo_gpus,
+                       allow_remote_settings=args.allow_remote_settings)
             return 0
         if args.record:
             return _record(args, settings)

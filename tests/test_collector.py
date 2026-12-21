@@ -488,5 +488,29 @@ class CollectorTests(unittest.TestCase):
         self.assertTrue(all(row["gpu_utilization"] is None for row in gpus[0]["processes"]))
 
 
+    @unittest.skipIf(os.name == "nt", "Linux procfs test")
+    def test_linux_processes_handles_empty_and_truncated_stat(self):
+        with tempfile.TemporaryDirectory() as proc_dir:
+            root = Path(proc_dir)
+            (root / "101").mkdir()
+            (root / "101" / "stat").write_bytes(b"")
+            (root / "101" / "status").write_bytes(b"")
+            (root / "102").mkdir()
+            (root / "102" / "stat").write_bytes(b"102 (short) S 1 2 3\n")
+            (root / "102" / "status").write_bytes(b"Name:\tshort\nUid:\t0\t0\t0\t0\nVmRSS:\t4 kB\n")
+            (root / "102" / "cmdline").write_bytes(b"short\x00")
+            collector = Collector.__new__(Collector)
+            collector._previous_processes = {}
+            collector._clock_ticks = 100
+            collector._boot_time = 1000.0
+            collector._users = {0: "root"}
+            with patch("sysmon.collector.psutil.PROCFS_PATH", str(root)):
+                rows = collector._processes()
+            pids = {row["pid"]: row for row in rows}
+            self.assertNotIn(101, pids)
+            self.assertIn(102, pids)
+            self.assertEqual(pids[102]["memory"], 4096)
+
+
 if __name__ == "__main__":
     unittest.main()

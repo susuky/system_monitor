@@ -93,9 +93,10 @@ class AlertEngine:
         self._pending.pop(key, None)
         return [event] if created else []
 
-    def evaluate(self, snapshot: dict[str, Any], host_id: str = "local") -> list[dict[str, Any]]:
+    def evaluate(self, snapshot: dict[str, Any], host_id: str = "local", *, restore: bool = True) -> list[dict[str, Any]]:
         self.sample_required = False
-        self._restore(host_id)
+        if restore:
+            self._restore(host_id)
         timestamp = float(snapshot["timestamp"])
         thresholds = self.settings["thresholds"]
         duration = float(self.settings["alert_duration"])

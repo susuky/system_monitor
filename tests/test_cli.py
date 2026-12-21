@@ -174,5 +174,16 @@ class CliExitTests(unittest.TestCase):
                     process.stderr.close()
 
 
+    def test_interval_upper_bound_and_allow_remote_settings_requires_web(self):
+        import io
+        from unittest.mock import patch
+        from sysmon import cli
+        for args in (["-i", "3601", "--once"], ["--allow-remote-settings", "--once"]):
+            with patch("sys.stderr", new_callable=io.StringIO):
+                with self.assertRaises(SystemExit) as ctx:
+                    cli.main(args)
+            self.assertEqual(ctx.exception.code, 2)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -279,5 +279,18 @@ class NotificationAPITests(unittest.TestCase):
         self.assertEqual(state["status"], "disabled")
 
 
+    def test_bounded_queue_drops_oldest_and_closes_cleanly(self):
+        from sysmon.notifications import MAX_QUEUE_SIZE, NotificationDelivery
+        gate = threading.Event()
+        delivery = NotificationDelivery({"notification_webhook_url": "http://127.0.0.1:9/hook", "notification_webhook_format": "json"})
+        with patch.object(delivery, "_deliver", side_effect=lambda *a, **k: (gate.wait(2), "")[1]):
+            events = [{"id": i, "status": "active", "host_id": "local", "title": f"E{i}", "rule": "cpu", "value": 90.0}
+                      for i in range(MAX_QUEUE_SIZE + 10)]
+            delivery.publish(events)
+            self.assertLessEqual(delivery._queue.qsize(), MAX_QUEUE_SIZE)
+            gate.set()
+            delivery.close()
+
+
 if __name__ == "__main__":
     unittest.main()

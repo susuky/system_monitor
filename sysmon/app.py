@@ -694,8 +694,8 @@ class SystemMonitorApp(App):
                         new_events = monitoring.ingest(data, host_id=host_id)
                         if new_events:
                             self.call_from_thread(self.notify_events, new_events)
-                        active_events = monitoring.store.events(active_only=True)
-                        self.call_from_thread(self.set_alert_count, len(active_events))
+                        active_count = monitoring.store.event_count(active_only=True)
+                        self.call_from_thread(self.set_alert_count, active_count)
                         self.recording_error = None
                     except (OSError, ValueError, sqlite3.Error) as error:
                         if self.recording_error != str(error):

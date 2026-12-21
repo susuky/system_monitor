@@ -13,7 +13,10 @@ from sysmon import swap
 from sysmon.app import CommandScreen
 from sysmon.collector import Collector
 from sysmon.screens import ConfirmSwapScreen, SwapScreen
-from test_app import right_click
+try:
+    from tests.test_app import right_click
+except ImportError:
+    from test_app import right_click
 
 GiB = 2**30
 
@@ -21,12 +24,27 @@ class SwapTests(unittest.TestCase):
     def test_proc_swaps_paths_and_units(self):
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "swaps"
-            source.write_text("Filename Type Size Used Priority\n/swap\\040file file 1048576 524288 -2\n/dev/zram0 partition 2048 1024 100\n")
+            source.write_text("Filename Type Size Used Priority\n\n/swap\\040file file 1048576 524288 -2\n   \n/dev/zram0 partition 2048 1024 100\n")
             rows = swap.linux_swap_devices(source)
             self.assertEqual(rows, [
                 {"name": "/swap file", "type": "file", "total": GiB, "used": GiB//2, "priority": -2},
                 {"name": "/dev/zram0", "type": "partition", "total": 2**21, "used": 2**20, "priority": 100},
             ])
+
+    def test_clear_swap_invokes_resolved_script_path_under_isolated_mode(self):
+        class FakeChild:
+            stdout = ["Clearing swap...\n"]
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def wait(self): return 0
+        with patch.object(swap.psutil, "WINDOWS", False), \
+             patch.object(swap.os, "geteuid", return_value=1000, create=True), \
+             patch.object(swap.subprocess, "Popen", return_value=FakeChild()) as popen:
+            swap.clear_swap()
+        argv = popen.call_args.args[0]
+        self.assertEqual(argv[:5], ["sudo", "-n", "--", swap.sys.executable, "-I"])
+        self.assertEqual(argv[5], str(Path(swap.__file__).resolve()))
+        self.assertEqual(argv[6:], ["--clear"])
 
     def test_clear_restores_devices_and_priorities(self):
         devices = [{"name": "/a", "used": GiB, "priority": -2},

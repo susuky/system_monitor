@@ -17,6 +17,8 @@ def linux_swap_devices(path=None):
     lines = source.read_text(encoding="utf-8", errors="surrogateescape").splitlines()[1:]
     rows = []
     for line in lines:
+        if not line.strip():
+            continue
         name, kind, total, used, priority = line.rsplit(None, 4)
         name = re.sub(r"\\([0-7]{3})", lambda match: chr(int(match.group(1), 8)), name)
         rows.append({"name": name, "type": kind, "total": int(total) * 1024,
@@ -57,7 +59,7 @@ def clear_swap(progress=lambda message: None):
     if os.geteuid() != 0:
         # Keep the off/on operation within one authenticated process.
         with subprocess.Popen(
-            ["sudo", "-n", "--", sys.executable, "-I", "-m", "sysmon.swap", "--clear"],
+            ["sudo", "-n", "--", sys.executable, "-I", str(Path(__file__).resolve()), "--clear"],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
         ) as child:
             last = ""

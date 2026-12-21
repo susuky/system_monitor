@@ -437,18 +437,21 @@ class Collector:
                 try:
                     stat = _read_process_file(directory, "stat")
                     # comm can contain spaces, newlines and closing parentheses.
-                    end = stat.rfind(b")") if stat else 0
-                    fields = stat[end + 2:].split() if stat else []
+                    end = stat.rfind(b")") if stat else -1
+                    fields = stat[end + 2:].split() if stat and end > 0 else []
+                    valid_stat = len(fields) >= 21
                     status = _read_process_file(directory, "status")
+                    if stat == b"" and not status:
+                        continue
                     # PF_KTHREAD with no address space has an empty cmdline.
-                    kernel_thread = fields and int(fields[6]) & 0x00200000 and fields[20] == b"0"
+                    kernel_thread = valid_stat and int(fields[6]) & 0x00200000 and fields[20] == b"0"
                     cmdline = None if kernel_thread else _read_process_file(directory, "cmdline")
                 except (FileNotFoundError, ProcessLookupError):
                     continue
                 finally:
                     os.close(directory)
                 stamp = time.monotonic()
-                if stat is not None:
+                if valid_stat:
                     row["name"] = os.fsdecode(stat[stat.find(b"(") + 1:end])
                     row["status"] = PROCESS_STATES.get(os.fsdecode(fields[0]), "?")
                     row["threads"] = int(fields[17])

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from queue import Queue
+from queue import Empty, Full, Queue
 import socket
 import threading
 import time
@@ -13,6 +13,7 @@ from urllib.request import Request, urlopen
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 HTTP_TIMEOUT = 3
+MAX_QUEUE_SIZE = 256
 
 
 class NotificationError(RuntimeError):
@@ -59,7 +60,7 @@ def format_payload(payload: dict[str, Any], kind: str) -> dict[str, Any]:
 class NotificationDelivery:
     def __init__(self, settings: dict[str, Any]) -> None:
         self._lock = threading.RLock()
-        self._queue: Queue = Queue()
+        self._queue: Queue = Queue(maxsize=MAX_QUEUE_SIZE)
         self._thread: threading.Thread | None = None
         self._closed = False
         self._url = ""
@@ -94,7 +95,18 @@ class NotificationDelivery:
                 self._thread = threading.Thread(target=self._work, name="vital-notifications", daemon=True)
                 self._thread.start()
             for event in events:
-                self._queue.put((self._url, self._format, event_payload(event, self._hosts)))
+                item = (self._url, self._format, event_payload(event, self._hosts))
+                try:
+                    self._queue.put_nowait(item)
+                except Full:
+                    try:
+                        self._queue.get_nowait()
+                    except Empty:
+                        pass
+                    try:
+                        self._queue.put_nowait(item)
+                    except Full:
+                        pass
 
     def _work(self) -> None:
         while (job := self._queue.get()) is not None:
@@ -158,6 +170,14 @@ class NotificationDelivery:
             self._closed = True
             thread = self._thread
             if thread is not None:
-                self._queue.put(None)
+                while True:
+                    try:
+                        self._queue.put_nowait(None)
+                        break
+                    except Full:
+                        try:
+                            self._queue.get_nowait()
+                        except Empty:
+                            pass
         if thread is not None:
             thread.join(timeout=HTTP_TIMEOUT + .5)

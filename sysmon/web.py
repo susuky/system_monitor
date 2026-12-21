@@ -5,6 +5,7 @@ import csv
 import errno
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import StringIO
+import ipaddress
 import json
 import math
 from pathlib import Path
@@ -23,6 +24,17 @@ from .notifications import NotificationError
 from .settings import SettingsWatcher, load_settings, save_settings
 
 ASSETS = Path(__file__).with_name("web_assets")
+
+
+def _is_loopback(address: str | None) -> bool:
+    if not address:
+        return False
+    if address.casefold() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(address).is_loopback
+    except ValueError:
+        return False
 
 
 class MonitorController:
@@ -49,25 +61,29 @@ class MonitorController:
             snapshot = {**snapshot, "demo": True}
             self._local_host_id = "demo:" + str(snapshot.get("hostname", socket.gethostname()))
             host_id = self._local_host_id
+        storage_error = ""
         try:
             self.session.ingest(snapshot, host_id=host_id)
-            self._storage_error = ""
         except (OSError, ValueError, sqlite3.Error) as error:
-            self._storage_error = str(error)
-        if local:
-            with self._lock:
+            storage_error = str(error)
+        with self._lock:
+            self._storage_error = storage_error
+            if local:
                 self._local_snapshot, self._local_seen, self._local_error = snapshot, time.time(), ""
 
     def _host_status(self, host_id: str, online: bool, error: str = "") -> None:
         try:
             self.session.host_status(host_id, online, error)
         except (OSError, sqlite3.Error) as exception:
-            self._storage_error = str(exception)
+            with self._lock:
+                self._storage_error = str(exception)
 
     def start(self) -> None:
         if self._thread is not None:
             return
-        self.fleet.configure(self.settings.get("fleet", []))
+        with self._lock:
+            fleet = list(self.settings.get("fleet", []))
+        self.fleet.configure(fleet)
         self._thread = threading.Thread(target=self._collect, name="vital-web-collector", daemon=True)
         self._thread.start()
 
@@ -78,21 +94,25 @@ class MonitorController:
             while not self._stop.is_set():
                 started = time.monotonic()
                 try:
-                    updated = self._settings_watcher.poll()
+                    with self._lock:
+                        updated = self._settings_watcher.poll()
+                        if updated is not None:
+                            saved_interval = updated["interval"]
+                            if saved_interval == self._saved_interval:
+                                updated["interval"] = self.settings["interval"]
+                            self._saved_interval = saved_interval
+                            self.settings = updated
                     if updated is not None:
-                        saved_interval = updated["interval"]
-                        if saved_interval == self._saved_interval:
-                            updated["interval"] = self.settings["interval"]
-                        self._saved_interval = saved_interval
                         self.session.configure(updated)
-                        self.settings = updated
                         self.fleet.configure(updated.get("fleet", []))
                     self._ingest(collector.sample())
                 except Exception as error:
                     with self._lock:
                         self._local_error = str(error)
                 self.fleet.check_stale()
-                self._stop.wait(max(.1, float(self.settings.get("interval", 1)) - (time.monotonic() - started)))
+                with self._lock:
+                    interval = float(self.settings.get("interval", 1))
+                self._stop.wait(max(.1, interval - (time.monotonic() - started)))
         except Exception as error:
             with self._lock:
                 self._local_error = str(error)
@@ -143,11 +163,14 @@ class MonitorController:
             host_rows.append({key: value for key, value in host.items() if key != "snapshot"} | {
                 "cpu": sample.get("cpu", {}).get("percent"), "memory": sample.get("memory", {}).get("percent"),
                 "gpu": max(gpu_values, default=None), "gpu_count": len(sample.get("gpus", []))})
+        with self._lock:
+            storage_error = self._storage_error
+            language = self.settings.get("language", "zh-TW")
+            recording = bool(self.settings.get("history_enabled", True))
         return {"hosts": host_rows, "host": host_id, "snapshot": snapshot,
-                "storage_error": self._storage_error, "server_time": time.time(),
+                "storage_error": storage_error, "server_time": time.time(),
                 "notifications": self.session.notifications.status(),
-                "language": self.settings.get("language", "zh-TW"),
-                "recording": bool(self.settings.get("history_enabled", True))}
+                "language": language, "recording": recording}
 
     def processes(self, host_id: str, query: str = "", sort: str = "cpu", offset: int = 0,
                   limit: int = 50, at: float | None = None, gpu_only: bool = False,
@@ -198,7 +221,9 @@ class MonitorController:
         self, host_id: str | None = None, *, q: str = "", since: float | None = None,
         until: float | None = None, active_only: bool = False, limit: int = 100, offset: int = 0,
     ) -> dict:
-        identities = (sorted({self._local_host_id, *(host["id"] for host in self.settings.get("fleet", []))})
+        with self._lock:
+            fleet = list(self.settings.get("fleet", []))
+        identities = (sorted({self._local_host_id, *(host["id"] for host in fleet)})
                       if self._demo_gpus else None)
         filters = {"host_id": self._resolve_host(host_id) if host_id is not None else None,
                    "q": q, "since": since, "until": until, "active_only": active_only,
@@ -214,18 +239,21 @@ class MonitorController:
     def update_settings(self, patch: dict) -> dict:
         if not isinstance(patch, dict):
             raise ValueError("Settings must be an object")
+        patch = dict(patch)
         if "fleet" in patch:
             if not isinstance(patch["fleet"], list):
                 raise ValueError("Hosts must be a list")
             patch["fleet"] = [validate_host(host) for host in patch["fleet"]]
             if len({host["id"] for host in patch["fleet"]}) != len(patch["fleet"]):
                 raise ValueError("Host IDs must be unique")
-        updated = save_settings(patch)
-        self._saved_interval = updated["interval"]
-        if "interval" not in patch:
-            updated["interval"] = self.settings["interval"]
+        with self._lock:
+            updated = save_settings(patch)
+            self._settings_watcher.sync()
+            self._saved_interval = updated["interval"]
+            if "interval" not in patch:
+                updated["interval"] = self.settings["interval"]
+            self.settings = updated
         self.session.configure(updated)
-        self.settings = updated
         self.fleet.configure(updated.get("fleet", []))
         return updated
 
@@ -250,7 +278,7 @@ class VitalHTTPServer(ThreadingHTTPServer):
         super().server_bind()
 
 
-def make_server(controller: MonitorController, host: str = "127.0.0.1", port: int = 8765) -> ThreadingHTTPServer:
+def make_server(controller: MonitorController, host: str = "127.0.0.1", port: int = 8765, *, allow_remote_settings: bool = False) -> ThreadingHTTPServer:
     class Handler(BaseHTTPRequestHandler):
         server_version = "Vital"
 
@@ -299,10 +327,19 @@ def make_server(controller: MonitorController, host: str = "127.0.0.1", port: in
 
         def _host_allowed(self) -> bool:
             hostname = urlsplit("http://" + self.headers.get("Host", "")).hostname
-            if host in ("127.0.0.1", "localhost", "::1") and hostname not in ("127.0.0.1", "localhost", "::1"):
+            if _is_loopback(host) and not _is_loopback(hostname):
                 self.json({"error": "Use the local Vital address"}, 403)
                 return False
             return True
+
+        def _remote_admin_allowed(self) -> bool:
+            if allow_remote_settings or _is_loopback(host):
+                return True
+            client_ip = self.client_address[0] if self.client_address else ""
+            if _is_loopback(client_ip):
+                return True
+            self.json({"error": "Remote settings and webhook changes require --allow-remote-settings"}, 403)
+            return False
 
         def do_GET(self) -> None:
             if not self._host_allowed():
@@ -361,7 +398,8 @@ def make_server(controller: MonitorController, host: str = "127.0.0.1", port: in
                 elif path == "/api/notifications":
                     self.json(controller.session.notifications.status())
                 elif path == "/api/settings":
-                    self.json(controller.settings)
+                    with controller._lock:
+                        self.json(dict(controller.settings))
                 elif path in ("/", "/index.html", "/app.js", "/styles.css", "/icon.svg"):
                     filename = "index.html" if path == "/" else path.lstrip("/")
                     mime = {"html": "text/html", "js": "text/javascript", "css": "text/css", "svg": "image/svg+xml"}[filename.rsplit(".", 1)[1]]
@@ -379,8 +417,9 @@ def make_server(controller: MonitorController, host: str = "127.0.0.1", port: in
             if not self._host_allowed():
                 return
             origin = self.headers.get("Origin")
-            expected_origin = "http://" + self.headers.get("Host", "")
-            if (origin is not None and origin != expected_origin) or self.headers.get("Sec-Fetch-Site") == "cross-site":
+            host_header = self.headers.get("Host", "")
+            allowed_origins = (f"http://{host_header}", f"https://{host_header}") if host_header else ()
+            if (origin is not None and origin not in allowed_origins) or self.headers.get("Sec-Fetch-Site") == "cross-site":
                 self.json({"error": "Open settings from the Vital dashboard"}, 403)
                 return
             if self.headers.get_content_type() != "application/json":
@@ -393,8 +432,12 @@ def make_server(controller: MonitorController, host: str = "127.0.0.1", port: in
                 body = json.loads(self.rfile.read(length))
                 path, _ = self._query()
                 if path == "/api/settings":
+                    if not self._remote_admin_allowed():
+                        return
                     self.json(controller.update_settings(body))
                 elif path == "/api/notifications/test":
+                    if not self._remote_admin_allowed():
+                        return
                     self.json(controller.session.notifications.test())
                 elif path.startswith("/api/events/") and path.endswith("/ack"):
                     event_id = int(path.split("/")[3])
@@ -414,11 +457,12 @@ def make_server(controller: MonitorController, host: str = "127.0.0.1", port: in
     return server
 
 
-def run_server(host: str = "127.0.0.1", port: int = 8765, settings: dict | None = None, *, demo_gpus: int = 0) -> int:
+def run_server(host: str = "127.0.0.1", port: int = 8765, settings: dict | None = None, *,
+               demo_gpus: int = 0, allow_remote_settings: bool = False) -> int:
     controller = MonitorController(settings, demo_gpus=demo_gpus)
     server = None
     try:
-        server = make_server(controller, host, port)
+        server = make_server(controller, host, port, allow_remote_settings=allow_remote_settings)
         controller.start()
         print(f"Vital: http://{host}:{server.server_port}", flush=True)
         server.serve_forever(poll_interval=.5)

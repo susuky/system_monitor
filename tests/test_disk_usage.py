@@ -10,7 +10,10 @@ from scripts.capture_demo import DemoApp, demo_snapshot
 from sysmon.app import CommandScreen
 from sysmon.disk_usage import DiskTree, directory_usage
 from sysmon.screens import DiskScreen
-from test_app import right_click
+try:
+    from tests.test_app import right_click
+except ImportError:
+    from test_app import right_click
 
 
 class DiskUsageTests(unittest.TestCase):

@@ -141,14 +141,14 @@ class DiskScreen(MonitorScreen):
             self.show_usage(self.scan_token, self.cache[path], True)
             return
         self.query_one("#disk-status", Static).update(self.t("掃描中…", "Scanning…"))
-        self.scan(path, self.scan_token)
+        self.scan(path, self.scan_token, tuple(self.trees))
 
     @work(thread=True, exclusive=True, exit_on_error=False)
-    def scan(self, path, token):
+    def scan(self, path, token, trees=()):
         rows = {}
         published = 0.0
         try:
-            existing = next((tree for tree in self.trees if path in tree.directories), None)
+            existing = next((tree for tree in trees if path in tree.directories), None)
             if existing is not None:
                 children = existing.cached_children(path, token.is_set)
                 if not token.is_set():

@@ -239,6 +239,9 @@ class SettingsWatcher:
         except OSError as error:
             raise SettingsError("read", path, str(error)) from error
 
+    def sync(self) -> None:
+        self._source, self._modified_at, self._size, self._inode = self._file_state()
+
     def poll(self) -> dict[str, Any] | None:
         source, modified_at, size, inode = self._file_state()
         if (source == self._source and modified_at == self._modified_at
