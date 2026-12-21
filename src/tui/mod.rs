@@ -251,11 +251,86 @@ fn handle_mouse(app: &mut TuiApp, mouse: MouseEvent) {
                 }
             }
 
-            // 9. GPU process rows
+            // 9. GPU process rows (1st click selects, 2nd click opens CommandScreen)
             let gp_rows = app.hits.gpu_proc_rows.clone();
             for (r, idx) in gp_rows {
                 if hit(r, col, row) {
-                    app.gpu_proc_selected = idx;
+                    if app.last_click_proc == Some(100000 + idx) && app.gpu_proc_selected == idx {
+                        let rows = app.gpu_process_rows();
+                        if let Some((gname, p)) = rows.get(idx) {
+                            app.open_command_modal(p, Some(gname.clone()), true);
+                        }
+                        app.last_click_proc = None;
+                    } else {
+                        app.gpu_proc_selected = idx;
+                        app.last_click_proc = Some(100000 + idx);
+                    }
+                    return;
+                }
+            }
+
+            // 10. Network process rows (1st click selects, 2nd click opens CommandScreen)
+            let net_rows = app.hits.net_proc_rows.clone();
+            for (r, idx) in net_rows {
+                if hit(r, col, row) {
+                    let net_p = app
+                        .snapshot
+                        .as_ref()
+                        .and_then(|s| s["network"]["processes"].as_array())
+                        .and_then(|arr| arr.get(idx))
+                        .cloned();
+                    if app.last_click_proc == Some(200000 + idx) {
+                        if let Some(p) = net_p {
+                            app.open_command_modal(&p, None, false);
+                        }
+                        app.last_click_proc = None;
+                    } else {
+                        app.last_click_proc = Some(200000 + idx);
+                    }
+                    return;
+                }
+            }
+
+            // 11. Main screen footer bar buttons (1:1 clickable Textual Footer)
+            let footer_btns = app.hits.footer_buttons.clone();
+            for (r, action_id) in footer_btns {
+                if hit(r, col, row) {
+                    match action_id {
+                        "cmd" => {
+                            if app.page == Page::Gpu {
+                                let rows = app.gpu_process_rows();
+                                if let Some((gname, p)) = rows.get(app.gpu_proc_selected) {
+                                    app.open_command_modal(p, Some(gname.clone()), true);
+                                }
+                            } else if let Some(p) = app.selected_process() {
+                                app.open_command_modal(&p, None, true);
+                            }
+                        }
+                        "kill" => app.open_kill_confirm(true),
+                        "quit" => {
+                            if !app.swap_clear_running {
+                                app.should_quit = true;
+                            }
+                        }
+                        "pause" => {
+                            app.paused = !app.paused;
+                            if !app.paused {
+                                app.refresh();
+                            }
+                        }
+                        "search" => {
+                            if !matches!(app.page, Page::Overview | Page::Processes) {
+                                app.page = Page::Processes;
+                            }
+                            app.search_mode = true;
+                        }
+                        "lang" => app.toggle_language(),
+                        "tools" => app.modal = Modal::Tools { selected: 0 },
+                        "history" => app.open_history_modal(),
+                        "alerts" => app.open_alerts_modal(),
+                        "details" => app.open_process_inspect(),
+                        _ => {}
+                    }
                     return;
                 }
             }
@@ -266,6 +341,12 @@ fn handle_mouse(app: &mut TuiApp, mouse: MouseEvent) {
 
 fn handle_modal_scroll(app: &mut TuiApp, delta: isize) {
     match app.modal {
+        Modal::Swap(_) => {
+            let max = swap_process_count(app).saturating_sub(1);
+            if let Modal::Swap(ref mut sw) = app.modal {
+                sw.selected = (sw.selected as isize + delta).clamp(0, max as isize) as usize;
+            }
+        }
         Modal::DiskUsage(ref mut d) => {
             let max = d.entries.len().saturating_sub(1);
             d.selected = (d.selected as isize + delta).clamp(0, max as isize) as usize;

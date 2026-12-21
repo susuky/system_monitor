@@ -2279,49 +2279,75 @@ fn draw_hardware_page(f: &mut Frame, app: &mut TuiApp, area: Rect) {
     f.render_widget(table, pad);
 }
 
-fn draw_footer(f: &mut Frame, app: &TuiApp, area: Rect) {
-    let zh = app.is_zh();
-    let pairs: [(&str, &str); 10] = if zh {
-        [
-            ("Enter", "完整指令"),
-            ("K", "強制結束"),
-            ("q", "離開"),
-            ("space", "暫停/恢復"),
-            ("/", "搜尋"),
-            ("l", "English"),
-            ("f2", "工具"),
-            ("h", "歷史"),
-            ("a", "警報"),
-            ("d", "診斷"),
-        ]
-    } else {
-        [
-            ("Enter", "Full command"),
-            ("K", "Kill"),
-            ("q", "Quit"),
-            ("space", "Pause/Resume"),
-            ("/", "Search"),
-            ("l", "繁體中文"),
-            ("f2", "Tools"),
-            ("h", "History"),
-            ("a", "Alerts"),
-            ("d", "Details"),
-        ]
-    };
+fn display_width(s: &str) -> u16 {
+    s.chars()
+        .map(|c| {
+            let u = c as u32;
+            if (0x1100..=0x115F).contains(&u)
+                || (0x2E80..=0xA4CF).contains(&u)
+                || (0xAC00..=0xD7A3).contains(&u)
+                || (0xF900..=0xFAFF).contains(&u)
+                || (0xFE10..=0xFE19).contains(&u)
+                || (0xFE30..=0xFE6F).contains(&u)
+                || (0xFF00..=0xFF60).contains(&u)
+                || (0xFFE0..=0xFFE6).contains(&u)
+            {
+                2
+            } else {
+                1
+            }
+        })
+        .sum()
+}
 
-    let mut spans = vec![Span::styled(" ", Style::default().bg(SURFACE))];
-    for (k, desc) in pairs {
-        spans.push(Span::styled(
-            format!(" {k} "),
-            Style::default().fg(CYAN).bg(BTN_BG).add_modifier(Modifier::BOLD),
-        ));
-        spans.push(Span::styled(
-            format!(" {desc}  "),
-            Style::default().fg(TEXT).bg(SURFACE),
-        ));
+fn draw_footer(f: &mut Frame, app: &mut TuiApp, area: Rect) {
+    let zh = app.is_zh();
+    let mut items: Vec<(&str, &str, &'static str)> = Vec::new();
+    match app.page {
+        Page::Overview | Page::Processes => {
+            items.push(("Enter", if zh { "完整指令" } else { "Full command" }, "cmd"));
+            items.push(("K", if zh { "強制結束" } else { "Kill" }, "kill"));
+        }
+        Page::Gpu => {
+            items.push(("Enter", if zh { "完整指令" } else { "Full command" }, "cmd"));
+        }
+        _ => {}
     }
+    items.extend_from_slice(&[
+        ("q", if zh { "離開" } else { "Quit" }, "quit"),
+        ("space", if zh { "暫停/恢復" } else { "Pause/Resume" }, "pause"),
+        ("/", if zh { "搜尋" } else { "Search" }, "search"),
+        ("l", if zh { "English" } else { "繁體中文" }, "lang"),
+        ("f2", if zh { "工具" } else { "Tools" }, "tools"),
+        ("h", if zh { "歷史" } else { "History" }, "history"),
+        ("a", if zh { "警報" } else { "Alerts" }, "alerts"),
+        ("d", if zh { "診斷" } else { "Details" }, "details"),
+    ]);
+
     f.render_widget(
-        Paragraph::new(Line::from(spans)).style(Style::default().bg(SURFACE).fg(TEXT)),
+        Paragraph::new("").style(Style::default().bg(SURFACE).fg(TEXT)),
         area,
     );
+    let mut x = area.x + 1;
+    for (k, desc, action_id) in items {
+        let key_str = format!(" {k} ");
+        let desc_str = format!(" {desc} ");
+        let item_w = display_width(&key_str) + display_width(&desc_str);
+        if x >= area.x + area.width {
+            break;
+        }
+        let avail = (area.x + area.width).saturating_sub(x);
+        let w = item_w.min(avail);
+        let rect = Rect::new(x, area.y, w, 1);
+        let line = Line::from(vec![
+            Span::styled(
+                key_str,
+                Style::default().fg(CYAN).bg(BTN_BG).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(desc_str, Style::default().fg(TEXT).bg(SURFACE)),
+        ]);
+        f.render_widget(Paragraph::new(line), rect);
+        app.hits.footer_buttons.push((rect, action_id));
+        x = x.saturating_add(item_w + 1);
+    }
 }

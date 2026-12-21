@@ -83,6 +83,7 @@ pub struct HitRegions {
     pub modal_items: Vec<(Rect, usize)>,
     pub modal_buttons: Vec<(Rect, &'static str)>,
     pub modal_rows: Vec<(Rect, usize)>,
+    pub footer_buttons: Vec<(Rect, &'static str)>,
 }
 
 #[derive(Debug, Clone)]
