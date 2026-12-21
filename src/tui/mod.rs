@@ -123,7 +123,13 @@ fn handle_mouse(app: &mut TuiApp, mouse: MouseEvent) {
             return;
         }
         MouseEventKind::Up(MouseButton::Right) => {
-            if let Modal::DiskUsage(ref d) = app.modal.clone() {
+            if let Modal::Command(ref cm) = app.modal {
+                if is_on_cmd_text(cm, col, row) {
+                    copy_command_modal(app);
+                    return;
+                }
+                close_modal(app);
+            } else if let Modal::DiskUsage(ref d) = app.modal.clone() {
                 if d.current != d.root {
                     if let Some(parent) = d.current.parent() {
                         app.disk_modal_navigate(parent.to_path_buf(), false);
@@ -184,6 +190,7 @@ fn handle_mouse(app: &mut TuiApp, mouse: MouseEvent) {
                 }
             }
             MouseEventKind::Up(MouseButton::Left) => {
+                let mut should_copy = false;
                 if let Modal::Command(ref mut cm) = app.modal {
                     if cm.selecting {
                         if let Some(pos) = map_cmd_mouse(cm, col, row) {
@@ -193,8 +200,13 @@ fn handle_mouse(app: &mut TuiApp, mouse: MouseEvent) {
                         if cm.sel_anchor == cm.sel_end {
                             cm.sel_anchor = None;
                             cm.sel_end = None;
+                        } else if extract_selected_command_text(cm).is_some() {
+                            should_copy = true;
                         }
                     }
+                }
+                if should_copy {
+                    copy_command_modal(app);
                 }
             }
             MouseEventKind::ScrollDown => handle_modal_scroll(app, 1),
@@ -488,7 +500,7 @@ fn close_modal(app: &mut TuiApp) {
 }
 
 fn handle_key(app: &mut TuiApp, key: KeyEvent) {
-    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+    if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C')) {
         if matches!(app.modal, Modal::Command(_)) {
             copy_command_modal(app);
             return;
@@ -1235,11 +1247,80 @@ fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
+fn is_on_cmd_text(
+    cm: &crate::tui::state::CommandModalState,
+    col: u16,
+    row: u16,
+) -> bool {
+    if !hit(cm.text_area, col, row) {
+        return false;
+    }
+    let rel_y = (row - cm.text_area.y) as usize;
+    let line_idx = cm.scroll as usize + rel_y;
+    if line_idx >= cm.wrapped_lines.len() {
+        return false;
+    }
+    let line = &cm.wrapped_lines[line_idx];
+    let line_w: usize = line
+        .chars()
+        .map(|c| if c.is_ascii() { 1 } else { 2 })
+        .sum();
+    let rel_x = (col - cm.text_area.x) as usize;
+    rel_x < line_w
+}
+
+#[cfg(windows)]
+fn write_windows_clipboard(text: &str) -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn OpenClipboard(hwnd: *mut std::ffi::c_void) -> i32;
+        fn EmptyClipboard() -> i32;
+        fn SetClipboardData(uformat: u32, hmem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+        fn CloseClipboard() -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalAlloc(uflags: u32, dwbytes: usize) -> *mut std::ffi::c_void;
+        fn GlobalLock(hmem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+        fn GlobalUnlock(hmem: *mut std::ffi::c_void) -> i32;
+        fn GlobalFree(hmem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+    }
+    const CF_UNICODETEXT: u32 = 13;
+    const GMEM_MOVEABLE: u32 = 0x0002;
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes = wide.len() * std::mem::size_of::<u16>();
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return false;
+        }
+        let _ = EmptyClipboard();
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        if hmem.is_null() {
+            let _ = CloseClipboard();
+            return false;
+        }
+        let ptr = GlobalLock(hmem) as *mut u16;
+        if ptr.is_null() {
+            let _ = GlobalFree(hmem);
+            let _ = CloseClipboard();
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+        let _ = GlobalUnlock(hmem);
+        let ok = !SetClipboardData(CF_UNICODETEXT, hmem).is_null();
+        if !ok {
+            let _ = GlobalFree(hmem);
+        }
+        let _ = CloseClipboard();
+        ok
+    }
+}
+
 fn write_clipboard(text: &str) {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
-    // 1. Always emit OSC 52 so copy works seamlessly over SSH / Windows Terminal / iTerm2 / Kitty / tmux
+    // 1. Always emit OSC 52 so copy works over SSH / Windows Terminal / iTerm2 / Kitty / WezTerm / tmux
     let b64 = base64_encode(text.as_bytes());
     let osc = if std::env::var_os("TMUX").is_some() {
         format!("\x1bPtmux;\x1b\x1b]52;c;{b64}\x07\x1b\\\x1b]52;c;{b64}\x07")
@@ -1250,42 +1331,81 @@ fn write_clipboard(text: &str) {
     let _ = out.write_all(osc.as_bytes());
     let _ = out.flush();
 
-    // 2. Also attempt native clipboard utilities if available (Wayland / X11 / macOS)
-    let candidates: &[(&str, &[&str])] = &[
-        ("wl-copy", &[]),
-        ("xclip", &["-selection", "clipboard"]),
-        ("xsel", &["--clipboard", "--input"]),
-        ("pbcopy", &[]),
-    ];
-    for (bin, args) in candidates {
-        if let Ok(mut child) = Command::new(bin)
-            .args(*args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(text.as_bytes());
+    // 2. Native OS clipboard
+    #[cfg(windows)]
+    {
+        if !write_windows_clipboard(text) {
+            if let Ok(mut child) = Command::new("clip.exe")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(text.as_bytes());
+                }
+                let _ = child.wait();
             }
-            let _ = child.wait();
-            break;
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        let over_ssh = std::env::var_os("SSH_CONNECTION").is_some()
+            || std::env::var_os("SSH_CLIENT").is_some()
+            || std::env::var_os("SSH_TTY").is_some();
+        if over_ssh {
+            return;
+        }
+        let mut candidates: Vec<(&str, &[&str])> = Vec::new();
+        if std::env::var_os("WSL_DISTRO_NAME").is_some() {
+            candidates.push(("clip.exe", &[]));
+        }
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            candidates.push(("wl-copy", &[]));
+        }
+        if std::env::var_os("DISPLAY").is_some() {
+            candidates.push(("xclip", &["-selection", "clipboard"]));
+            candidates.push(("xsel", &["--clipboard", "--input"]));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            candidates.push(("pbcopy", &[]));
+        }
+        for (bin, args) in candidates {
+            if let Ok(mut child) = Command::new(bin)
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(text.as_bytes());
+                }
+                let _ = child.wait();
+                break;
+            }
         }
     }
 }
 
 fn copy_command_modal(app: &mut TuiApp) {
     let zh = app.is_zh();
-    let text = if let Modal::Command(ref cm) = app.modal {
-        extract_selected_command_text(cm).unwrap_or_else(|| cm.command.clone())
+    let (text, is_sel) = if let Modal::Command(ref cm) = app.modal {
+        match extract_selected_command_text(cm) {
+            Some(sel) => (sel, true),
+            None => (cm.command.clone(), false),
+        }
     } else {
         return;
     };
     write_clipboard(&text);
-    let msg = if zh {
-        "已複製到剪貼簿".to_string()
-    } else {
-        "Copied to clipboard".to_string()
+    let msg = match (zh, is_sel) {
+        (true, true) => format!("已複製選取內容 ({} 字元)", text.chars().count()),
+        (true, false) => "已複製完整指令到剪貼簿".to_string(),
+        (false, true) => format!("Copied selection ({} chars)", text.chars().count()),
+        (false, false) => "Copied full command to clipboard".to_string(),
     };
     if let Modal::Command(ref mut cm) = app.modal {
         cm.status = msg.clone();

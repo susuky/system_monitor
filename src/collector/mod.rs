@@ -145,6 +145,14 @@ fn read_hostname() -> String {
             return t.to_string();
         }
     }
+    #[cfg(windows)]
+    {
+        if let Some(name) = sysinfo::System::host_name() {
+            if !name.is_empty() {
+                return name;
+            }
+        }
+    }
     #[cfg(unix)]
     {
         let mut buf = [0u8; 256];
@@ -276,6 +284,16 @@ pub struct Collector {
     jetson_temp: Option<PathBuf>,
     gpu_status: String,
     demo_gpus: usize,
+    #[cfg(windows)]
+    win_sys: sysinfo::System,
+    #[cfg(windows)]
+    win_disks: sysinfo::Disks,
+    #[cfg(windows)]
+    win_networks: sysinfo::Networks,
+    #[cfg(windows)]
+    win_users: sysinfo::Users,
+    #[cfg(windows)]
+    win_net_time: Option<Instant>,
 }
 
 impl Collector {
@@ -290,7 +308,7 @@ impl Collector {
         let wsl = kernel.contains("microsoft") || kernel.contains("wsl");
         let hostname = read_hostname();
 
-        let physical_cores = {
+        let physical_cores: Option<usize> = {
             let mut pairs = HashSet::new();
             if let Some(topo) = hardware.get("topology").and_then(|v| v.as_array()) {
                 for row in topo {
@@ -299,9 +317,39 @@ impl Collector {
                     }
                 }
             }
-            if pairs.is_empty() { None } else { Some(pairs.len()) }
+            #[cfg(windows)]
+            { None }
+            #[cfg(not(windows))]
+            { if pairs.is_empty() { None } else { Some(pairs.len()) } }
         };
 
+        #[cfg(windows)]
+        let mut win_sys = {
+            let mut s = sysinfo::System::new_all();
+            s.refresh_cpu_all();
+            s.refresh_memory();
+            s
+        };
+        #[cfg(windows)]
+        {
+            if let Some(obj) = hardware.as_object_mut() {
+                obj.insert("os".into(), json!(sysinfo::System::long_os_version().unwrap_or_else(|| "Windows".into())));
+                obj.insert("kernel".into(), json!(sysinfo::System::kernel_version().unwrap_or_default()));
+                obj.insert("arch".into(), json!(std::env::consts::ARCH));
+                if let Some(cpu0) = win_sys.cpus().first() {
+                    obj.insert("cpu_model".into(), json!(cpu0.brand().trim()));
+                }
+                obj.insert("logical_cores".into(), json!(win_sys.cpus().len()));
+                if let Some(pc) = win_sys.physical_core_count() {
+                    obj.insert("physical_cores".into(), json!(pc));
+                }
+            }
+        }
+        #[cfg(windows)]
+        let physical_cores = win_sys.physical_core_count();
+        #[cfg(windows)]
+        let uptime = sysinfo::System::uptime() as f64;
+        #[cfg(not(windows))]
         let uptime = fs::read_to_string("/proc/uptime")
             .ok()
             .and_then(|s| s.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()))
@@ -406,6 +454,16 @@ impl Collector {
             jetson_temp,
             gpu_status,
             demo_gpus,
+            #[cfg(windows)]
+            win_sys,
+            #[cfg(windows)]
+            win_disks: sysinfo::Disks::new_with_refreshed_list(),
+            #[cfg(windows)]
+            win_networks: sysinfo::Networks::new_with_refreshed_list(),
+            #[cfg(windows)]
+            win_users: sysinfo::Users::new_with_refreshed_list(),
+            #[cfg(windows)]
+            win_net_time: Some(Instant::now()),
         }
     }
 
@@ -631,6 +689,36 @@ fn find_status_u64(status: &[u8], prefix: &[u8]) -> Option<u64> {
 }
 
 impl Collector {
+    #[cfg(windows)]
+    fn sample_cpu(&mut self) -> Value {
+        self.win_sys.refresh_cpu_all();
+        let cpus = self.win_sys.cpus();
+        let logical = cpus.len().max(1);
+        let core_ids: Vec<usize> = (0..cpus.len()).collect();
+        let per_core: Vec<Value> = cpus.iter().map(|c| json!((c.cpu_usage() as f64 * 10.0).round() / 10.0)).collect();
+        let per_core_times: Vec<Value> = cpus.iter().map(|c| json!({
+            "user": (c.cpu_usage() as f64 * 10.0).round() / 10.0,
+            "system": 0.0, "idle": (100.0 - c.cpu_usage() as f64).max(0.0),
+        })).collect();
+        let avg = (self.win_sys.global_cpu_usage() as f64 * 10.0).round() / 10.0;
+        let freq = cpus.iter().map(|c| c.frequency()).filter(|&f| f > 0).max().map(|f| f as f64);
+        json!({
+            "percent": avg,
+            "per_core": per_core,
+            "core_ids": core_ids,
+            "times": { "user": avg, "system": 0.0, "iowait": 0.0, "idle": (100.0 - avg).max(0.0) },
+            "per_core_times": per_core_times,
+            "logical": logical,
+            "physical": self.physical_cores,
+            "frequency_mhz": freq,
+            "load": Value::Null,
+            "temperature": Value::Null,
+            "power_watts": Value::Null,
+            "power_status": "",
+        })
+    }
+
+    #[cfg(not(windows))]
     fn sample_cpu(&mut self) -> Value {
         let (total, cores) = Self::read_cpu_times().unwrap_or_default();
         let core_ids: Vec<usize> = cores.keys().copied().collect();
@@ -669,6 +757,40 @@ impl Collector {
         })
     }
 
+    #[cfg(windows)]
+    fn sample_memory(&mut self) -> Value {
+        self.win_sys.refresh_memory();
+        let total = self.win_sys.total_memory();
+        let used = self.win_sys.used_memory();
+        let available = self.win_sys.available_memory();
+        let free = self.win_sys.free_memory();
+        let percent = if total > 0 { Some(((used as f64 / total as f64) * 100.0).clamp(0.0, 100.0)) } else { Some(0.0) };
+        let swap_total = self.win_sys.total_swap();
+        let swap_used = self.win_sys.used_swap();
+        let swap_free = self.win_sys.free_swap();
+        let swap_percent = if swap_total > 0 { (swap_used as f64 / swap_total as f64) * 100.0 } else { 0.0 };
+        json!({
+            "total": total,
+            "available": available,
+            "used": used,
+            "free": free,
+            "cached": 0u64,
+            "buffers": 0u64,
+            "shared": 0u64,
+            "percent": percent,
+            "speeds_mts": self.memory_speeds,
+            "swap": {
+                "total": swap_total,
+                "used": swap_used,
+                "free": swap_free,
+                "percent": swap_percent,
+                "in_rate": Value::Null,
+                "out_rate": Value::Null,
+            },
+        })
+    }
+
+    #[cfg(not(windows))]
     fn sample_memory(&mut self) -> Value {
         let mut kv: HashMap<String, u64> = HashMap::new();
         if let Ok(txt) = fs::read_to_string("/proc/meminfo") {
@@ -772,6 +894,55 @@ impl Collector {
         name
     }
 
+    #[cfg(windows)]
+    fn sample_processes(&mut self) -> Vec<Value> {
+        self.win_sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+        let mut rows = Vec::new();
+        for (pid, proc_) in self.win_sys.processes() {
+            let pid_u = pid.as_u32();
+            let name = proc_.name().to_string_lossy().into_owned();
+            let user = proc_.user_id()
+                .and_then(|uid| self.win_users.get_user_by_id(uid))
+                .map(|u| u.name().to_string())
+                .unwrap_or_default();
+            let status = match proc_.status() {
+                sysinfo::ProcessStatus::Run => "running",
+                sysinfo::ProcessStatus::Sleep | sysinfo::ProcessStatus::Idle => "sleeping",
+                sysinfo::ProcessStatus::Stop => "stopped",
+                sysinfo::ProcessStatus::Zombie => "zombie",
+                _ => "sleeping",
+            };
+            let cmd = proc_.cmd().iter().map(|s| s.to_string_lossy()).collect::<Vec<_>>().join(" ");
+            let command = if cmd.is_empty() {
+                proc_.exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| name.clone())
+            } else {
+                cmd
+            };
+            rows.push(json!({
+                "pid": pid_u,
+                "name": name,
+                "user": user,
+                "status": status,
+                "cpu": (proc_.cpu_usage() as f64 * 10.0).round() / 10.0,
+                "memory": proc_.memory(),
+                "swap": proc_.virtual_memory(),
+                "threads": Value::Null,
+                "command": command,
+                "create_time": proc_.start_time() as f64,
+                "ppid": proc_.parent().map(|p| p.as_u32() as i64),
+            }));
+        }
+        rows.sort_by(|a, b| {
+            let ca = a["cpu"].as_f64().unwrap_or(0.0);
+            let cb = b["cpu"].as_f64().unwrap_or(0.0);
+            let ma = a["memory"].as_u64().unwrap_or(0);
+            let mb = b["memory"].as_u64().unwrap_or(0);
+            cb.partial_cmp(&ca).unwrap_or(std::cmp::Ordering::Equal).then_with(|| mb.cmp(&ma))
+        });
+        rows
+    }
+
+    #[cfg(not(windows))]
     fn sample_processes(&mut self) -> Vec<Value> {
         let mut rows = Vec::new();
         let mut next_prev = HashMap::with_capacity(self.prev_processes.len());
@@ -976,7 +1147,32 @@ impl Collector {
 }
 
 impl Collector {
-    fn sample_disks(&self) -> Vec<Value> {
+    #[cfg(windows)]
+    fn sample_disks(&mut self) -> Vec<Value> {
+        self.win_disks.refresh(true);
+        let mut rows = Vec::new();
+        for d in self.win_disks.list() {
+            let total = d.total_space();
+            if total == 0 { continue; }
+            let avail = d.available_space();
+            let used = total.saturating_sub(avail);
+            let pct = (used as f64 / total as f64) * 100.0;
+            rows.push(json!({
+                "device": d.name().to_string_lossy().into_owned(),
+                "mount": d.mount_point().to_string_lossy().into_owned(),
+                "fstype": d.file_system().to_string_lossy().into_owned(),
+                "total": total,
+                "used": used,
+                "free": avail,
+                "percent": (pct * 10.0).round() / 10.0,
+            }));
+        }
+        rows.sort_by(|a, b| a["mount"].as_str().unwrap_or("").cmp(b["mount"].as_str().unwrap_or("")));
+        rows
+    }
+
+    #[cfg(not(windows))]
+    fn sample_disks(&mut self) -> Vec<Value> {
         let mut mounts: Vec<(String, String, String)> = Vec::new();
         let Ok(content) = fs::read_to_string("/proc/mounts") else {
             return Vec::new();
@@ -1074,6 +1270,48 @@ impl Collector {
         rows
     }
 
+    #[cfg(windows)]
+    fn sample_network(&mut self) -> Value {
+        let now = Instant::now();
+        let dt = self.win_net_time.map(|t| now.duration_since(t).as_secs_f64()).unwrap_or(0.0);
+        self.win_networks.refresh(true);
+        self.win_net_time = Some(now);
+        let mut total_recv_bps = 0.0_f64;
+        let mut total_send_bps = 0.0_f64;
+        let mut interfaces = Vec::new();
+        for (name, data) in self.win_networks.list() {
+            let (recv_bps, send_bps) = if dt > 0.05 {
+                (data.received() as f64 / dt, data.transmitted() as f64 / dt)
+            } else {
+                (0.0, 0.0)
+            };
+            if !name.to_lowercase().contains("loopback") {
+                total_recv_bps += recv_bps;
+                total_send_bps += send_bps;
+            }
+            let addrs: Vec<String> = data.ip_networks().iter().map(|ip| ip.addr.to_string()).collect();
+            let ipv4 = addrs.iter().find(|a| !a.contains(':')).cloned();
+            interfaces.push(json!({
+                "name": name,
+                "is_up": true,
+                "speed": Value::Null,
+                "address": ipv4.or_else(|| addrs.first().cloned()).unwrap_or_default(),
+                "addresses": addrs,
+                "recv_bps": recv_bps,
+                "send_bps": send_bps,
+                "bytes_recv": data.total_received(),
+                "bytes_sent": data.total_transmitted(),
+            }));
+        }
+        interfaces.sort_by(|a, b| {
+            let ta = a["recv_bps"].as_f64().unwrap_or(0.0) + a["send_bps"].as_f64().unwrap_or(0.0);
+            let tb = b["recv_bps"].as_f64().unwrap_or(0.0) + b["send_bps"].as_f64().unwrap_or(0.0);
+            tb.partial_cmp(&ta).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        json!({ "recv_bps": total_recv_bps, "send_bps": total_send_bps, "interfaces": interfaces })
+    }
+
+    #[cfg(not(windows))]
     fn sample_network(&mut self) -> Value {
         let now = Instant::now();
         let dt = self.net_time.map(|t| now.duration_since(t).as_secs_f64()).unwrap_or(0.0);

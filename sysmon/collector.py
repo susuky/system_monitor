@@ -766,7 +766,7 @@ class Collector:
         windows_traffic = self._process_network.sample(()) if psutil.WINDOWS else None
         processes = self._processes()
         rates, network_status = (windows_traffic if windows_traffic is not None
-                                 else self._process_network.sample(row["pid"] for row in processes))
+                                 else self._process_network.sample([row["pid"] for row in processes]))
         names = {row["pid"]: row["name"] for row in processes if row["pid"] in rates}
         network_processes = [
             {"pid": pid, "name": names.get(pid, ""), "recv_rate": received, "send_rate": sent}

@@ -23,7 +23,7 @@ fn now_unix() -> f64 {
 }
 
 pub fn ssh_argv(host: &FleetHost) -> Vec<String> {
-    let executable = "ssh".to_string();
+    let mut executable = "ssh".to_string();
     #[cfg(windows)]
     {
         if let Ok(pf) = std::env::var("ProgramFiles") {

@@ -133,7 +133,7 @@ def _resolve_owners(cache, needed, live_inodes, pids):
         if inode not in cache or (cache[inode] is not None and cache[inode] not in live_pids)
     ]
     if missing:
-        resolved = _owners(missing, pids)
+        resolved = _owners(missing, live_pids)
         for inode in missing:
             cache[inode] = resolved.get(inode)
     return cache

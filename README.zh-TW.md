@@ -92,11 +92,38 @@ Linux 和 WSL2 用 `sudo .venv/bin/vital` 量測 TCP 和 UDP，一般權限可�
 
 ### 環境需求
 
-- Linux（x86_64／aarch64）、WSL2 或原生 Windows（PowerShell 5.1 或 7）。從原始碼安裝或打包 Windows 版需要 Python 3.10 以上及 `venv`、`pip`；獨立的 Windows 執行檔不需另外安裝 Python。
+- Linux（x86_64／aarch64，glibc 2.28 以上）、WSL2 或原生 Windows（x86_64）。
+- 預編譯的 Rust 單一執行檔（`vital-linux-x86_64`、`vital-linux-aarch64`、`vital.exe`）不需安裝 Python 或其他執行環境。從原始碼編譯需要 Rust（`cargo` 1.75 以上）；舊版 Python CLI 需要 Python 3.10 以上。
 - 可顯示 Unicode 的終端機；繁中介面需要中文字型。
-- 獨立 NVIDIA GPU 透過驅動程式的 NVML 讀取。NVIDIA Jetson 平台（JetPack 5）直接讀取系統提供的 GPU 負載、核心時脈與溫度。
+- 獨立 NVIDIA GPU（支援多卡）透過驅動程式的 NVML 讀取。NVIDIA Jetson 平台（JetPack 5／6）直接讀取系統提供的 GPU 負載、核心時脈與溫度。
 
-### 在 Linux 或 WSL2 安裝
+### 下載預編譯執行檔（建議）
+
+從 [GitHub Releases](https://github.com/susuky/system_monitor/releases) 下載對應平台的單一執行檔即可直接執行：
+
+- **Linux x86_64／WSL2**：`vital-linux-x86_64`
+- **Linux ARM64（aarch64／NVIDIA Jetson／Raspberry Pi）**：`vital-linux-aarch64`
+- **Windows x86_64**：`vital.exe`（可直接雙擊或在 PowerShell／Windows Terminal 執行）
+
+```bash
+chmod +x vital-linux-x86_64
+mkdir -p "$HOME/.local/bin"
+mv vital-linux-x86_64 "$HOME/.local/bin/vital"
+vital
+```
+
+### 從原始碼編譯（Rust）
+
+```bash
+git clone https://github.com/susuky/system_monitor.git
+cd system_monitor
+cargo build --release
+mkdir -p "$HOME/.local/bin"
+ln -sf "$PWD/target/release/vital" "$HOME/.local/bin/vital"
+vital
+```
+
+### 舊版 Python CLI（Linux 或 WSL2）
 
 ```bash
 git clone https://github.com/susuky/system_monitor.git
@@ -213,7 +240,7 @@ vital --lang zh-TW
 
 概覽與 CPU 頁面可勾選「>1%」篩選忙碌核心。程序總覽顯示前 100 筆；「程序」頁列出全部符合條件的程序，GPU 頁列出運算與圖形程序。
 
-完整指令視窗會自動換行。可拖曳選取文字，用方向鍵、`PageUp`／`PageDown` 或 `Home`／`End` 捲動，並在空白處按滑鼠右鍵關閉。概覽的 GPU 面板也可直接點 PID 或程序名稱開啟完整指令。從「概覽」或「程序」的程序清單開啟完整指令時，也可點選視窗底部的「強制結束」。
+完整指令視窗會自動換行。反白拖曳放開左鍵會自動複製選取文字；在文字上按滑鼠右鍵會複製選取內容（未選取時複製完整指令）且不關閉視窗；按 `Ctrl+C` 亦可複製（SSH 環境透過 OSC 52、本機同步寫入系統剪貼簿）。可用方向鍵、`PageUp`／`PageDown` 或 `Home`／`End` 捲動，在空白處按滑鼠右鍵或按 `Esc` 關閉。概覽的 GPU 面板也可直接點 PID 或程序名稱開啟完整指令。從「概覽」或「程序」的程序清單開啟完整指令時，也可點選視窗底部的「強制結束」。
 
 ## Swap／分頁檔
 

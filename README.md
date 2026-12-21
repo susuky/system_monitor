@@ -92,11 +92,38 @@ Run `sudo .venv/bin/vital` on Linux or WSL2 to measure TCP and UDP. A standard l
 
 ### Requirements
 
-- Linux (x86_64 or aarch64), WSL2, or native Windows (PowerShell 5.1 or 7). Source installs and Windows builds need Python 3.10 or later, `venv`, and `pip`; the standalone Windows executable runs without Python installed.
+- Linux (x86_64 or aarch64, glibc 2.28+), WSL2, or native Windows (x86_64).
+- Prebuilt single-file Rust binaries (`vital-linux-x86_64`, `vital-linux-aarch64`, `vital.exe`) require no Python or runtime installation. Building from source requires Rust (`cargo` 1.75+); the legacy Python CLI requires Python 3.10+.
 - A terminal with Unicode support. The Traditional Chinese interface also needs a Chinese font.
-- Discrete NVIDIA GPUs are read through the driver's NVML library. The NVIDIA Jetson platform (JetPack 5) uses GPU load, core clock, and temperature readings exposed by the system.
+- Discrete NVIDIA GPUs (including multi-GPU hosts) are read through the driver's NVML library. The NVIDIA Jetson platform (JetPack 5/6) uses GPU load, core clock, and temperature readings exposed by the system.
 
-### Install on Linux or WSL2
+### Download Prebuilt Binaries (Recommended)
+
+Download the single-file binary for your platform from [GitHub Releases](https://github.com/susuky/system_monitor/releases):
+
+- **Linux x86_64 / WSL2**: `vital-linux-x86_64`
+- **Linux ARM64 (aarch64 / NVIDIA Jetson / Raspberry Pi)**: `vital-linux-aarch64`
+- **Windows x86_64**: `vital.exe` (double-click or run from PowerShell / Windows Terminal)
+
+```bash
+chmod +x vital-linux-x86_64
+mkdir -p "$HOME/.local/bin"
+mv vital-linux-x86_64 "$HOME/.local/bin/vital"
+vital
+```
+
+### Build from Source (Rust)
+
+```bash
+git clone https://github.com/susuky/system_monitor.git
+cd system_monitor
+cargo build --release
+mkdir -p "$HOME/.local/bin"
+ln -sf "$PWD/target/release/vital" "$HOME/.local/bin/vital"
+vital --lang en
+```
+
+### Legacy Python CLI (Linux / WSL2)
 
 ```bash
 git clone https://github.com/susuky/system_monitor.git
@@ -208,12 +235,12 @@ Click a column heading to sort. Click it again to reverse the order, and a third
 | `Home` / `End` | Jump to the beginning / end of the table's columns |
 | `Enter` | Open the selected process's full command |
 | `k` | Force-end the selected process in Overview or Processes after confirmation |
-| `Ctrl+C` | Copy selected text (or the entire command if nothing is selected); quit elsewhere |
+| `Ctrl+C` | Copy selected text (or the entire command if nothing is selected) in the full-command window; quit elsewhere |
 | `q` or right-click | Quit from the main screen |
 
 Use the `>1%` checkbox in Overview or CPU to show only busy cores. Overview lists the top 100 processes. The Processes tab lists all matching processes, and the GPU tab lists compute and graphics processes.
 
-The full-command window wraps long commands. Drag to select text and use arrow keys, `PageUp` / `PageDown`, or `Home` / `End` to scroll. Right-click a blank area to close it. Clicking a PID or process name in Overview's GPU panel also opens its full command. The full-command window opened from the Overview or Processes list also has a clickable **Kill** action.
+The full-command window wraps long commands. Drag-selecting text automatically copies on mouse release; right-clicking on text copies the selection (or full command) without closing; `Ctrl+C` also copies (via OSC 52 over SSH and native clipboard locally). Use arrow keys, `PageUp` / `PageDown`, or `Home` / `End` to scroll, and right-click a blank area or press `Esc` to close it. Clicking a PID or process name in Overview's GPU panel also opens its full command. The full-command window opened from the Overview or Processes list also has a clickable **Kill** action.
 
 ## Swap / page files
 
