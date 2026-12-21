@@ -11,6 +11,7 @@ pub struct LinuxProcessNetwork {
     counters: HashMap<(u32, u64), (u64, u64)>,
     inode_owners: HashMap<u32, Option<u32>>,
     stamp: Option<Instant>,
+    last_fd_scan: Option<Instant>,
 }
 
 impl LinuxProcessNetwork {
@@ -19,6 +20,7 @@ impl LinuxProcessNetwork {
             counters: HashMap::new(),
             inode_owners: HashMap::new(),
             stamp: None,
+            last_fd_scan: None,
         }
     }
 
@@ -89,7 +91,12 @@ impl LinuxProcessNetwork {
                 Some(None) => false,
             })
             .collect();
-        if !missing.is_empty() {
+        let allow_scan = self
+            .last_fd_scan
+            .map(|t| now.duration_since(t).as_secs_f64() >= 3.0)
+            .unwrap_or(true);
+        if !missing.is_empty() && allow_scan {
+            self.last_fd_scan = Some(now);
             let resolved = resolve_inode_owners(&missing, pids);
             for inode in missing {
                 self.inode_owners.insert(inode, resolved.get(&inode).copied().flatten());
@@ -277,20 +284,19 @@ fn resolve_inode_owners(inodes: &[u32], pids: &[u32]) -> HashMap<u32, Option<u32
     let targets: HashMap<String, u32> = inodes.iter().map(|&i| (format!("socket:[{i}]"), i)).collect();
     let mut owners: HashMap<u32, Option<u32>> = HashMap::new();
     for &pid in pids {
+        if owners.len() >= targets.len() {
+            break;
+        }
         let fd_dir = format!("/proc/{pid}/fd");
         let Ok(entries) = fs::read_dir(&fd_dir) else { continue };
         for entry in entries.flatten() {
             if let Ok(link) = fs::read_link(entry.path()) {
                 if let Some(s) = link.to_str() {
                     if let Some(&inode) = targets.get(s) {
-                        owners
-                            .entry(inode)
-                            .and_modify(|existing| {
-                                if *existing != Some(pid) {
-                                    *existing = None;
-                                }
-                            })
-                            .or_insert(Some(pid));
+                        owners.entry(inode).or_insert(Some(pid));
+                        if owners.len() >= targets.len() {
+                            break;
+                        }
                     }
                 }
             }

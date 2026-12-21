@@ -47,6 +47,54 @@ impl Drop for TerminalGuard {
     }
 }
 
+
+#[cfg(unix)]
+static SIGHUP_RECEIVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn handle_sighup(_sig: libc::c_int) {
+    SIGHUP_RECEIVED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(unix)]
+fn install_sighup_handler() {
+    SIGHUP_RECEIVED.store(false, std::sync::atomic::Ordering::SeqCst);
+    unsafe {
+        libc::signal(libc::SIGHUP, handle_sighup as libc::sighandler_t);
+    }
+}
+
+#[cfg(unix)]
+fn tty_hangup() -> bool {
+    if SIGHUP_RECEIVED.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
+    unsafe {
+        if libc::isatty(0) == 0 || libc::isatty(1) == 0 {
+            return true;
+        }
+        let mut pfd = libc::pollfd {
+            fd: 0,
+            events: 0,
+            revents: 0,
+        };
+        if libc::poll(&mut pfd, 1, 0) >= 0 {
+            if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(not(unix))]
+fn install_sighup_handler() {}
+
+#[cfg(not(unix))]
+fn tty_hangup() -> bool {
+    false
+}
+
 fn hit(rect: Rect, col: u16, row: u16) -> bool {
     col >= rect.x && col < rect.x + rect.width && row >= rect.y && row < rect.y + rect.height
 }
@@ -123,6 +171,7 @@ pub fn run_tui(settings: Settings, demo_gpus: usize) -> Result<(), String> {
         crossterm::terminal::SetTitle("vital")
     )
     .map_err(|e| format!("Failed to enter alternate screen: {e}"))?;
+    install_sighup_handler();
     let _guard = TerminalGuard;
 
     let backend = CrosstermBackend::new(stdout);
@@ -133,6 +182,9 @@ pub fn run_tui(settings: Settings, demo_gpus: usize) -> Result<(), String> {
     let mut last_tick = Instant::now();
     let mut needs_redraw = true;
     loop {
+        if tty_hangup() {
+            break;
+        }
         if needs_redraw {
             app.expire_banner();
             terminal
@@ -176,7 +228,11 @@ pub fn run_tui(settings: Settings, demo_gpus: usize) -> Result<(), String> {
                     break;
                 }
             },
-            Ok(false) => {}
+            Ok(false) => {
+                if tty_hangup() {
+                    break;
+                }
+            }
             Err(_) => break,
         }
         if last_tick.elapsed() >= Duration::from_millis(tick_ms) {

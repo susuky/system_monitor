@@ -2,6 +2,7 @@
 
 pub mod linux_memory;
 pub mod linux_network;
+pub mod windows_network;
 pub mod nvml;
 pub mod smbios;
 
@@ -16,6 +17,8 @@ use serde_json::{json, Value};
 
 use crate::gpu_demo;
 use linux_network::LinuxProcessNetwork;
+#[cfg(windows)]
+use windows_network::WindowsProcessNetwork;
 use nvml::NvmlClient;
 
 const CPU_SENSORS: &[&str] = &[
@@ -270,7 +273,8 @@ pub struct Collector {
     prev_cores: BTreeMap<usize, CpuTimes>,
     prev_swap: Option<(Instant, f64, f64)>,
     prev_processes: HashMap<(u32, u64), (Instant, f64)>,
-    process_meta: HashMap<(u32, u64, String), (String, String)>,
+    process_meta: HashMap<(u32, u64, String), (String, String, String, Option<u64>)>,
+    proc_status_tick: u64,
     kthread_users: HashMap<(u32, u64, String), String>,
     uid_cache: HashMap<u32, String>,
     prev_disk: HashMap<String, DiskCounter>,
@@ -294,6 +298,8 @@ pub struct Collector {
     win_users: sysinfo::Users,
     #[cfg(windows)]
     win_net_time: Option<Instant>,
+    #[cfg(windows)]
+    win_process_network: WindowsProcessNetwork,
 }
 
 impl Collector {
@@ -441,6 +447,7 @@ impl Collector {
             prev_swap: None,
             prev_processes: HashMap::new(),
             process_meta: HashMap::new(),
+            proc_status_tick: 0,
             kthread_users: HashMap::new(),
             uid_cache: HashMap::new(),
             prev_disk: HashMap::new(),
@@ -464,6 +471,8 @@ impl Collector {
             win_users: sysinfo::Users::new_with_refreshed_list(),
             #[cfg(windows)]
             win_net_time: Some(Instant::now()),
+            #[cfg(windows)]
+            win_process_network: WindowsProcessNetwork::new(),
         }
     }
 
@@ -953,6 +962,8 @@ impl Collector {
 
     #[cfg(not(windows))]
     fn sample_processes(&mut self) -> Vec<Value> {
+        self.proc_status_tick = self.proc_status_tick.wrapping_add(1);
+        let refresh_status_full = self.proc_status_tick % 10 == 1;
         let mut rows = Vec::new();
         let mut next_prev = HashMap::with_capacity(self.prev_processes.len());
         let mut next_meta = HashMap::with_capacity(self.process_meta.len());
@@ -1026,15 +1037,15 @@ impl Collector {
                 } else {
                     None
                 };
-                let status = if ckuser.is_some() {
-                    None
-                } else {
-                    read_proc_file_at(dir_fd, &status_c, false)
-                };
                 let cmeta = if !kthread {
                     mkey.as_ref().and_then(|k| self.process_meta.get(k).cloned())
                 } else {
                     None
+                };
+                let status = if ckuser.is_some() || (cmeta.is_some() && !refresh_status_full) {
+                    None
+                } else {
+                    read_proc_file_at(dir_fd, &status_c, false)
                 };
                 let cmdline = if kthread || cmeta.is_some() {
                     None
@@ -1104,13 +1115,24 @@ impl Collector {
                         p_swap = Some(swap_kb.saturating_mul(1024));
                     }
                 }
+            } else if valid_stat && !kernel_thread {
+                // Fast path: RSS directly from /proc/<pid>/stat field[21] (pages) without opening /proc/<pid>/status
+                if let Some(rss_pages) = fields_owned.get(21).and_then(|s| s.parse::<u64>().ok()) {
+                    p_mem = Some(rss_pages.saturating_mul(self.page_size as u64));
+                }
             }
 
-            if let Some((cm_cmd, cm_name)) = cached_meta {
+            if let Some((cm_cmd, cm_name, cm_user, cm_swap)) = cached_meta {
                 p_cmd = cm_cmd.clone();
                 p_name = cm_name.clone();
+                if p_user.is_empty() {
+                    p_user = cm_user.clone();
+                }
+                if p_swap.is_none() {
+                    p_swap = cm_swap;
+                }
                 if let Some(mk) = meta_key {
-                    next_meta.insert(mk, (cm_cmd, cm_name));
+                    next_meta.insert(mk, (cm_cmd, cm_name, p_user.clone(), p_swap));
                 }
             } else if let Some(ref cb) = cmdline_opt {
                 if !cb.is_empty() {
@@ -1129,7 +1151,7 @@ impl Collector {
                     }
                 }
                 if let Some(mk) = meta_key {
-                    next_meta.insert(mk, (p_cmd.clone(), p_name.clone()));
+                    next_meta.insert(mk, (p_cmd.clone(), p_name.clone(), p_user.clone(), p_swap));
                 }
             }
 
@@ -1545,6 +1567,16 @@ impl Collector {
         let pids: Vec<u32> = processes.iter()
             .filter_map(|p| p.get("pid").and_then(|v| v.as_u64()).map(|v| v as u32))
             .collect();
+        let disks = self.sample_disks();
+        let disk_io = self.sample_disk_io();
+        let mut network = self.sample_network();
+        #[cfg(windows)]
+        let (net_by_pid, proc_net_status) = {
+            let rx = network.get("recv_bps").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let tx = network.get("send_bps").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            self.win_process_network.sample(&pids, rx, tx)
+        };
+        #[cfg(not(windows))]
         let (net_by_pid, proc_net_status) = self.process_network.sample(&pids);
         let mut proc_map: HashMap<u32, Value> = HashMap::with_capacity(processes.len());
         for p in &mut processes {
@@ -1558,9 +1590,6 @@ impl Collector {
                 proc_map.insert(pid, p.clone());
             }
         }
-        let disks = self.sample_disks();
-        let disk_io = self.sample_disk_io();
-        let mut network = self.sample_network();
         if let Some(net_obj) = network.as_object_mut() {
             let mut proc_net_rows: Vec<Value> = net_by_pid.iter().map(|(&pid, &(rx, tx))| {
                 let p = proc_map.get(&pid);

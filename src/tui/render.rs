@@ -829,8 +829,9 @@ fn draw_summary_cards(f: &mut Frame, app: &mut TuiApp, area: Rect) {
 
 fn draw_overview(f: &mut Frame, app: &mut TuiApp, area: Rect) {
     let zh = app.is_zh();
-    // Exact Python overview CSS: #overview-top { height: 21; } #overview-bottom { height: 1fr; min-height: 7; }
-    let top_h = 21u16.min(area.height.saturating_sub(7).max(10));
+    // Scale top row proportionally on tall windows while keeping 21 rows on standard ~45-row terminals
+    let target_top = ((area.height as u32 * 45) / 100) as u16;
+    let top_h = target_top.clamp(21, 28).min(area.height.saturating_sub(7).max(10));
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(top_h), Constraint::Min(7)])
@@ -1326,13 +1327,13 @@ fn render_process_table(
         format!("{}{}", t(zh, "程序", "Command"), sort_suffix(app, SortBy::Name)),
     ];
     let col_keys: [&'static str; 6] = ["pid", "user", "cpu", "memory", "status", "command"];
-    let col_widths = [8u16, 10, 8, 10, 10, area.width.saturating_sub(52).max(10)];
+    let col_widths = [8u16, 10, 8, 10, 10, area.width.saturating_sub(56).max(10)];
 
     // Register clickable header hitboxes
     let mut hx = area.x;
     for (k, &cw) in col_keys.iter().zip(col_widths.iter()) {
         app.hits.proc_headers.push((Rect::new(hx, area.y, cw, 1), k));
-        hx = hx.saturating_add(cw + 1);
+        hx = hx.saturating_add(cw + 2);
     }
 
     let header = Row::new(hdr_cells)
@@ -1420,7 +1421,7 @@ fn render_process_table(
         ],
     )
     .header(header)
-    .column_spacing(1)
+    .column_spacing(2)
     .style(Style::default().bg(BG).fg(TEXT));
 
     f.render_widget(table, area);
