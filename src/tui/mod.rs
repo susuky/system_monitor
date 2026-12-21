@@ -60,7 +60,7 @@ extern "C" fn handle_sighup(_sig: libc::c_int) {
 fn install_sighup_handler() {
     SIGHUP_RECEIVED.store(false, std::sync::atomic::Ordering::SeqCst);
     unsafe {
-        libc::signal(libc::SIGHUP, handle_sighup as libc::sighandler_t);
+        libc::signal(libc::SIGHUP, handle_sighup as *const () as libc::sighandler_t);
     }
 }
 
@@ -100,13 +100,18 @@ fn hit(rect: Rect, col: u16, row: u16) -> bool {
 }
 
 #[cfg(windows)]
-fn init_windows_console() {
+mod win_console {
+    use super::*;
+
     #[repr(C)]
+    #[derive(Clone, Copy, Default)]
     struct Coord {
         x: i16,
         y: i16,
     }
+
     #[repr(C)]
+    #[derive(Clone, Copy)]
     struct ConsoleFontInfoEx {
         cb_size: u32,
         n_font: u32,
@@ -115,41 +120,226 @@ fn init_windows_console() {
         font_weight: u32,
         face_name: [u16; 32],
     }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct WinRect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[link(name = "kernel32")]
     extern "system" {
-        fn SetConsoleOutputCP(wCodePageID: u32) -> i32;
-        fn SetConsoleCP(wCodePageID: u32) -> i32;
-        fn GetStdHandle(nStdHandle: u32) -> isize;
+        fn SetConsoleOutputCP(w_code_page_id: u32) -> i32;
+        fn SetConsoleCP(w_code_page_id: u32) -> i32;
+        fn GetStdHandle(n_std_handle: u32) -> isize;
+        fn GetConsoleWindow() -> isize;
+        fn GetCurrentConsoleFontEx(
+            h_console_output: isize,
+            b_maximum_window: i32,
+            lp_console_current_font_ex: *mut ConsoleFontInfoEx,
+        ) -> i32;
         fn SetCurrentConsoleFontEx(
-            hConsoleOutput: isize,
-            bMaximumWindow: i32,
-            lpConsoleCurrentFontEx: *mut ConsoleFontInfoEx,
+            h_console_output: isize,
+            b_maximum_window: i32,
+            lp_console_current_font_ex: *mut ConsoleFontInfoEx,
         ) -> i32;
     }
-    unsafe {
-        let _ = SetConsoleOutputCP(65001);
-        let _ = SetConsoleCP(65001);
-        // When launched directly in legacy conhost.exe (outside Windows Terminal),
-        // switch away from tiny CJK serif fallback (MingLiU/NSimSun) to a clean monospace font.
-        if std::env::var_os("WT_SESSION").is_none() {
-            const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
-            let h = GetStdHandle(STD_OUTPUT_HANDLE);
-            if h != 0 && h != -1 {
-                for face in ["Cascadia Mono", "Consolas"] {
-                    let mut info = ConsoleFontInfoEx {
-                        cb_size: std::mem::size_of::<ConsoleFontInfoEx>() as u32,
-                        n_font: 0,
-                        dw_font_size: Coord { x: 0, y: 18 },
-                        font_family: 0x36, // FF_MODERN | FIXED_PITCH
-                        font_weight: 400,
-                        face_name: [0u16; 32],
-                    };
-                    for (i, u) in face.encode_utf16().take(31).enumerate() {
-                        info.face_name[i] = u;
-                    }
-                    if SetCurrentConsoleFontEx(h, 0, &mut info) != 0 {
-                        break;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetForegroundWindow() -> isize;
+        fn GetClassNameW(h_wnd: isize, lp_class_name: *mut u16, n_max_count: i32) -> i32;
+        fn GetWindowRect(h_wnd: isize, lp_rect: *mut WinRect) -> i32;
+        fn SetWindowPos(
+            h_wnd: isize,
+            h_wnd_insert_after: isize,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            u_flags: u32,
+        ) -> i32;
+        fn IsIconic(h_wnd: isize) -> i32;
+        fn IsZoomed(h_wnd: isize) -> i32;
+    }
+
+    const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+
+    fn find_terminal_hwnd(is_wt: bool) -> isize {
+        unsafe {
+            if is_wt {
+                let fg = GetForegroundWindow();
+                if fg != 0 {
+                    let mut buf = [0u16; 128];
+                    let len = GetClassNameW(fg, buf.as_mut_ptr(), buf.len() as i32);
+                    if len > 0 {
+                        let cls = String::from_utf16_lossy(&buf[..len as usize]);
+                        if cls == "CASCADIA_HOSTING_WINDOW_CLASS" {
+                            return fg;
+                        }
                     }
                 }
+                0
+            } else {
+                GetConsoleWindow()
+            }
+        }
+    }
+
+    fn read_window_size(hwnd: isize) -> Option<(i32, i32)> {
+        if hwnd == 0 {
+            return None;
+        }
+        unsafe {
+            if IsIconic(hwnd) != 0 {
+                return None;
+            }
+            let mut r = WinRect::default();
+            if GetWindowRect(hwnd, &mut r) == 0 {
+                return None;
+            }
+            let w = r.right - r.left;
+            let h = r.bottom - r.top;
+            if (300..=7680).contains(&w) && (200..=4320).contains(&h) {
+                Some((w, h))
+            } else {
+                None
+            }
+        }
+    }
+
+    fn read_conhost_font_size() -> Option<i16> {
+        unsafe {
+            let h = GetStdHandle(STD_OUTPUT_HANDLE);
+            if h == 0 || h == -1 {
+                return None;
+            }
+            let mut info = ConsoleFontInfoEx {
+                cb_size: std::mem::size_of::<ConsoleFontInfoEx>() as u32,
+                n_font: 0,
+                dw_font_size: Coord::default(),
+                font_family: 0,
+                font_weight: 0,
+                face_name: [0u16; 32],
+            };
+            if GetCurrentConsoleFontEx(h, 0, &mut info) != 0 {
+                let sz = info.dw_font_size.y;
+                if (8..=72).contains(&sz) {
+                    return Some(sz);
+                }
+            }
+            None
+        }
+    }
+
+    pub struct WindowsConsoleState {
+        hwnd: isize,
+        is_wt: bool,
+        last_w: Option<i32>,
+        last_h: Option<i32>,
+        last_font: Option<i16>,
+        pub pending_save_at: Option<Instant>,
+    }
+
+    impl WindowsConsoleState {
+        pub fn init(settings: &Settings) -> Self {
+            let is_wt = std::env::var_os("WT_SESSION").is_some();
+            unsafe {
+                let _ = SetConsoleOutputCP(65001);
+                let _ = SetConsoleCP(65001);
+                if !is_wt {
+                    let h = GetStdHandle(STD_OUTPUT_HANDLE);
+                    if h != 0 && h != -1 {
+                        let target_font = settings.font_size.unwrap_or(18).clamp(8, 72);
+                        for face in ["Cascadia Mono", "Consolas"] {
+                            let mut info = ConsoleFontInfoEx {
+                                cb_size: std::mem::size_of::<ConsoleFontInfoEx>() as u32,
+                                n_font: 0,
+                                dw_font_size: Coord { x: 0, y: target_font },
+                                font_family: 0x36,
+                                font_weight: 400,
+                                face_name: [0u16; 32],
+                            };
+                            for (i, u) in face.encode_utf16().take(31).enumerate() {
+                                info.face_name[i] = u;
+                            }
+                            if SetCurrentConsoleFontEx(h, 0, &mut info) != 0 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            let hwnd = find_terminal_hwnd(is_wt);
+            if hwnd != 0 {
+                if let (Some(w), Some(h)) = (settings.window_width, settings.window_height) {
+                    unsafe {
+                        if IsZoomed(hwnd) == 0 && IsIconic(hwnd) == 0 {
+                            let _ = SetWindowPos(
+                                hwnd,
+                                0,
+                                0,
+                                0,
+                                w.clamp(300, 7680),
+                                h.clamp(200, 4320),
+                                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                            );
+                        }
+                    }
+                }
+            }
+            let cur_size = read_window_size(hwnd);
+            let cur_font = if is_wt { None } else { read_conhost_font_size() };
+            Self {
+                hwnd,
+                is_wt,
+                last_w: cur_size.map(|s| s.0),
+                last_h: cur_size.map(|s| s.1),
+                last_font: cur_font,
+                pending_save_at: None,
+            }
+        }
+
+        pub fn note_resize(&mut self) {
+            self.pending_save_at = Some(Instant::now() + Duration::from_millis(600));
+        }
+
+        pub fn flush_if_due(&mut self, force: bool) {
+            if !force {
+                let Some(due) = self.pending_save_at else { return };
+                if Instant::now() < due {
+                    return;
+                }
+            }
+            self.pending_save_at = None;
+            let cur_size = read_window_size(self.hwnd);
+            let cur_font = if self.is_wt { None } else { read_conhost_font_size() };
+            let mut patch = serde_json::Map::new();
+            if let Some((w, h)) = cur_size {
+                if self.last_w != Some(w) || self.last_h != Some(h) {
+                    patch.insert("window_width".into(), serde_json::json!(w));
+                    patch.insert("window_height".into(), serde_json::json!(h));
+                    self.last_w = Some(w);
+                    self.last_h = Some(h);
+                }
+            }
+            if let Some(f) = cur_font {
+                if self.last_font != Some(f) {
+                    patch.insert("font_size".into(), serde_json::json!(f));
+                    self.last_font = Some(f);
+                }
+            }
+            if !patch.is_empty() {
+                let _ = crate::settings::save_settings_to(
+                    &crate::settings::config_path(),
+                    &serde_json::Value::Object(patch),
+                );
             }
         }
     }
@@ -157,7 +347,7 @@ fn init_windows_console() {
 
 pub fn run_tui(settings: Settings, demo_gpus: usize) -> Result<(), String> {
     #[cfg(windows)]
-    init_windows_console();
+    let mut win_console = win_console::WindowsConsoleState::init(&settings);
 
     let controller = MonitorController::new(Some(settings.clone()), demo_gpus)?;
     controller.start();
@@ -216,6 +406,8 @@ pub fn run_tui(settings: Settings, demo_gpus: usize) -> Result<(), String> {
                         }
                     }
                     Ok(Event::Resize(_, _)) => {
+                        #[cfg(windows)]
+                        win_console.note_resize();
                         needs_redraw = true;
                     }
                     Ok(_) => {}
@@ -248,11 +440,15 @@ pub fn run_tui(settings: Settings, demo_gpus: usize) -> Result<(), String> {
             }
             needs_redraw = true;
         }
+        #[cfg(windows)]
+        win_console.flush_if_due(false);
         if app.should_quit {
             break;
         }
     }
 
+    #[cfg(windows)]
+    win_console.flush_if_due(true);
     controller.close();
     Ok(())
 }

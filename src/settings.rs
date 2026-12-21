@@ -60,6 +60,12 @@ pub struct Settings {
     pub thresholds: Thresholds,
     pub fleet: Vec<FleetHost>,
     pub web_port: u16,
+    #[serde(default)]
+    pub window_width: Option<i32>,
+    #[serde(default)]
+    pub window_height: Option<i32>,
+    #[serde(default)]
+    pub font_size: Option<i16>,
 }
 
 impl Default for Settings {
@@ -78,6 +84,9 @@ impl Default for Settings {
             thresholds: Thresholds::default(),
             fleet: Vec::new(),
             web_port: 8765,
+            window_width: None,
+            window_height: None,
+            font_size: None,
         }
     }
 }
@@ -244,6 +253,33 @@ pub fn validate_settings_patch(base: &Settings, patch: &Value) -> Result<Setting
         let n = as_int(v, "web_port")?;
         if !(1..=65535).contains(&n) { return Err("web_port must be between 1 and 65535".into()); }
         s.web_port = n as u16;
+    }
+    if let Some(v) = obj.get("window_width") {
+        if v.is_null() {
+            s.window_width = None;
+        } else {
+            let n = as_int(v, "window_width")?;
+            if !(300..=7680).contains(&n) { return Err("window_width must be between 300 and 7680".into()); }
+            s.window_width = Some(n as i32);
+        }
+    }
+    if let Some(v) = obj.get("window_height") {
+        if v.is_null() {
+            s.window_height = None;
+        } else {
+            let n = as_int(v, "window_height")?;
+            if !(200..=4320).contains(&n) { return Err("window_height must be between 200 and 4320".into()); }
+            s.window_height = Some(n as i32);
+        }
+    }
+    if let Some(v) = obj.get("font_size") {
+        if v.is_null() {
+            s.font_size = None;
+        } else {
+            let n = as_int(v, "font_size")?;
+            if !(8..=72).contains(&n) { return Err("font_size must be between 8 and 72".into()); }
+            s.font_size = Some(n as i16);
+        }
     }
     if let Some(v) = obj.get("thresholds") {
         let map = v.as_object().ok_or_else(|| "thresholds must be an object".to_string())?;
