@@ -50,23 +50,7 @@ fn t<'a>(zh: bool, zh_s: &'a str, en_s: &'a str) -> &'a str {
 }
 
 fn char_width(c: char) -> usize {
-    let cp = c as u32;
-    if cp == 0 {
-        0
-    } else if (0x1100..=0x115F).contains(&cp)
-        || (0x2E80..=0xA4CF).contains(&cp)
-        || (0xAC00..=0xD7A3).contains(&cp)
-        || (0xF900..=0xFAFF).contains(&cp)
-        || (0xFE10..=0xFE19).contains(&cp)
-        || (0xFE30..=0xFE6F).contains(&cp)
-        || (0xFF00..=0xFF60).contains(&cp)
-        || (0xFFE0..=0xFFE6).contains(&cp)
-        || (0x20000..=0x2FFFD).contains(&cp)
-    {
-        2
-    } else {
-        1
-    }
+    unicode_width::UnicodeWidthChar::width(c).unwrap_or(0)
 }
 
 pub fn str_width(s: &str) -> usize {
@@ -399,7 +383,8 @@ fn draw_top_bar(f: &mut Frame, app: &mut TuiApp, area: Rect) {
     let zh = app.is_zh();
     let alert_count = app.active_events.len();
     let show_alert = alert_count > 0;
-    let tools_w = 4u16;
+    let t_lbl = t(zh, " F2 工具 ", " F2 Tools ");
+    let tools_w = str_width(t_lbl) as u16;
     let alert_w = if show_alert { 4u16 } else { 0u16 };
     let line_w = area.width.saturating_sub(tools_w + alert_w);
 
@@ -472,7 +457,7 @@ fn draw_top_bar(f: &mut Frame, app: &mut TuiApp, area: Rect) {
     }
 
     app.hits.tools_btn = Some(tools_rect);
-    let t_lbl = t(zh, " F2 工具 ", " F2 Tools");
+    // t_lbl computed above to size tools_rect accurately
     f.render_widget(
         Paragraph::new(Line::from(Span::styled(t_lbl, Style::default().fg(TEXT).bg(BTN_BG))))
             .style(Style::default().bg(BTN_BG)),
@@ -1170,7 +1155,7 @@ fn draw_overview_gpu(f: &mut Frame, app: &mut TuiApp, area: Rect, zh: bool) {
                 )));
             } else {
                 let show_name = w >= 41;
-                let nw = if show_name { w.saturating_sub(33).max(6) } else { 0 };
+                let nw = if show_name { w.saturating_sub(35).max(6) } else { 0 };
                 let hdr_style = Style::default().fg(MUTED).add_modifier(Modifier::UNDERLINED);
                 if show_name {
                     lines.push(Line::from(vec![
@@ -1333,11 +1318,11 @@ fn render_process_table(
         t(zh, "記憶體", "Memory")
     };
     let hdr_cells = vec![
-        format!("PID{}", sort_suffix(app, SortBy::Pid)),
-        t(zh, "使用者", "User").to_string(),
-        format!("{cpu_lbl}{}", sort_suffix(app, SortBy::Cpu)),
-        format!("{mem_lbl}{}", sort_suffix(app, SortBy::Memory)),
-        t(zh, "狀態", "State").to_string(),
+        pad_right_w(&format!("PID{}", sort_suffix(app, SortBy::Pid)), 8),
+        pad_right_w(t(zh, "使用者", "User"), 10),
+        pad_left_w(&format!("{cpu_lbl}{}", sort_suffix(app, SortBy::Cpu)), 8),
+        pad_left_w(&format!("{mem_lbl}{}", sort_suffix(app, SortBy::Memory)), 10),
+        pad_right_w(t(zh, "狀態", "State"), 10),
         format!("{}{}", t(zh, "程序", "Command"), sort_suffix(app, SortBy::Name)),
     ];
     let col_keys: [&'static str; 6] = ["pid", "user", "cpu", "memory", "status", "command"];
@@ -1412,11 +1397,11 @@ fn render_process_table(
                 st = st.add_modifier(Modifier::BOLD);
             }
             Row::new(vec![
-                Cell::from(pid),
-                Cell::from(user),
-                Cell::from(fmt_num(cpu_v, "", 1)),
-                Cell::from(fmt_opt_size(mem_v)),
-                Cell::from(state),
+                Cell::from(pad_right_w(&pid, 8)),
+                Cell::from(pad_right_w(&user, 10)),
+                Cell::from(pad_left_w(&fmt_num(cpu_v, "", 1), 8)),
+                Cell::from(pad_left_w(&fmt_opt_size(mem_v), 10)),
+                Cell::from(pad_right_w(&state, 10)),
                 Cell::from(cmd),
             ])
             .style(st)
@@ -1449,7 +1434,7 @@ fn render_disk_throughput_lines(app: &TuiApp, width: usize, detail: bool, zh: bo
     let r_str = fmt_opt_rate(r_now);
     let w_str = fmt_opt_rate(w_now);
     let label_w = str_width(r_lbl).max(str_width(w_lbl));
-    let rate_w = 12usize.max(r_str.len()).max(w_str.len());
+    let rate_w = 12usize.max(str_width(&r_str)).max(str_width(&w_str));
     let prefix_w = label_w + 1 + rate_w;
     let plot_w = width.saturating_sub(prefix_w + 2).min(90);
 
@@ -2011,15 +1996,15 @@ fn draw_gpu_page(f: &mut Frame, app: &mut TuiApp, area: Rect) {
 
     // GPU processes table
     let header = Row::new(vec![
-        "PID",
-        t(zh, "使用者", "User"),
-        t(zh, "卡號", "Dev"),
-        t(zh, "類型", "Type"),
-        "GPU%",
-        t(zh, "顯存", "GPU memory"),
-        "CPU%",
-        t(zh, "主記憶體", "Host memory"),
-        t(zh, "指令", "Command"),
+        "PID".to_string(),
+        t(zh, "使用者", "User").to_string(),
+        t(zh, "卡號", "Dev").to_string(),
+        t(zh, "類型", "Type").to_string(),
+        pad_left_w("GPU%", 6),
+        pad_left_w(t(zh, "顯存", "GPU memory"), 12),
+        pad_left_w("CPU%", 7),
+        pad_left_w(t(zh, "主記憶體", "Host memory"), 11),
+        t(zh, "指令", "Command").to_string(),
     ])
     .style(Style::default().bg(SURFACE).fg(MUTED).add_modifier(Modifier::BOLD));
 
@@ -2059,10 +2044,10 @@ fn draw_gpu_page(f: &mut Frame, app: &mut TuiApp, area: Rect) {
                 p["user"].as_str().unwrap_or("—").to_string(),
                 dev.to_string(),
                 kind.to_string(),
-                fmt_num(p["gpu_utilization"].as_f64(), "", 0),
-                fmt_opt_size(p["memory"].as_u64()),
-                fmt_num(p["cpu"].as_f64().or_else(|| p["cpu_percent"].as_f64()), "", 1),
-                fmt_opt_size(p["host_memory"].as_u64()),
+                pad_left_w(&fmt_num(p["gpu_utilization"].as_f64(), "", 0), 6),
+                pad_left_w(&fmt_opt_size(p["memory"].as_u64()), 12),
+                pad_left_w(&fmt_num(p["cpu"].as_f64().or_else(|| p["cpu_percent"].as_f64()), "", 1), 7),
+                pad_left_w(&fmt_opt_size(p["host_memory"].as_u64()), 11),
                 cmd,
             ])
             .style(Style::default().bg(bg).fg(fg))

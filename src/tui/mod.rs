@@ -53,13 +53,57 @@ fn hit(rect: Rect, col: u16, row: u16) -> bool {
 
 #[cfg(windows)]
 fn init_windows_console() {
+    #[repr(C)]
+    struct Coord {
+        x: i16,
+        y: i16,
+    }
+    #[repr(C)]
+    struct ConsoleFontInfoEx {
+        cb_size: u32,
+        n_font: u32,
+        dw_font_size: Coord,
+        font_family: u32,
+        font_weight: u32,
+        face_name: [u16; 32],
+    }
     extern "system" {
         fn SetConsoleOutputCP(wCodePageID: u32) -> i32;
         fn SetConsoleCP(wCodePageID: u32) -> i32;
+        fn GetStdHandle(nStdHandle: u32) -> isize;
+        fn SetCurrentConsoleFontEx(
+            hConsoleOutput: isize,
+            bMaximumWindow: i32,
+            lpConsoleCurrentFontEx: *mut ConsoleFontInfoEx,
+        ) -> i32;
     }
     unsafe {
         let _ = SetConsoleOutputCP(65001);
         let _ = SetConsoleCP(65001);
+        // When launched directly in legacy conhost.exe (outside Windows Terminal),
+        // switch away from tiny CJK serif fallback (MingLiU/NSimSun) to a clean monospace font.
+        if std::env::var_os("WT_SESSION").is_none() {
+            const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+            let h = GetStdHandle(STD_OUTPUT_HANDLE);
+            if h != 0 && h != -1 {
+                for face in ["Cascadia Mono", "Consolas"] {
+                    let mut info = ConsoleFontInfoEx {
+                        cb_size: std::mem::size_of::<ConsoleFontInfoEx>() as u32,
+                        n_font: 0,
+                        dw_font_size: Coord { x: 0, y: 18 },
+                        font_family: 0x36, // FF_MODERN | FIXED_PITCH
+                        font_weight: 400,
+                        face_name: [0u16; 32],
+                    };
+                    for (i, u) in face.encode_utf16().take(31).enumerate() {
+                        info.face_name[i] = u;
+                    }
+                    if SetCurrentConsoleFontEx(h, 0, &mut info) != 0 {
+                        break;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1622,6 +1666,57 @@ mod tui_edit_tests {
         assert!(handle_text_edit(&mut buf, &mut cur, key(KeyCode::Char('u'), KeyModifiers::CONTROL)));
         assert_eq!(buf, "");
         assert_eq!(cur, 0);
+    }
+
+    #[test]
+    fn test_zh_layout_no_clipping() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        use serde_json::json;
+
+        let mut settings = Settings::default();
+        settings.language = "zh-TW".to_string();
+        let ctrl = MonitorController::new(Some(settings.clone()), 0).unwrap();
+        let mut app = state::TuiApp::new(ctrl, settings);
+        app.snapshot = Some(json!({
+            "hostname": "super4090",
+            "timestamp": 1797876000.0,
+            "uptime": 432000.0,
+            "hardware": {"os": "Windows 11 Home", "cpu_model": "i9-13900KF", "physical_cores": 24, "logical_cores": 32},
+            "cpu": {"percent": 22.7, "physical": 24, "logical": 32, "frequency_mhz": 3000.0, "per_core": [10.0, 20.0], "core_ids": [0, 1], "times": {"user": 22.7, "system": 0.0, "iowait": 0.0}},
+            "memory": {"used": 28_000_000_000u64, "total": 68_000_000_000u64, "percent": 44.7, "cached": null, "shared": null, "swap": {"used": 0u64, "total": 12_000_000_000u64, "percent": 0.0}},
+            "network": {"recv_bps": 74000.0, "send_bps": 33000.0, "processes": [], "interfaces": []},
+            "gpu": {"status": "OK", "devices": [{
+                "index": 0, "name": "NVIDIA GeForce RTX 4090", "utilization": 1.0,
+                "memory_used": 3_000_000_000u64, "memory_total": 25_000_000_000u64, "memory_percent": 12.0,
+                "clock_graphics": 480.0, "clock_memory": 405.0, "temperature": 34.0, "power": 17.0, "fan": 0.0,
+                "processes": [{"pid": 20024, "name": "chrome.exe", "gpu_utilization": 1.0, "cpu_percent": 2.5, "memory": 512_000_000u64}]
+            }]},
+            "disks": [{"mount": "C:\\", "used": 1_100_000_000_000u64, "free": 770_000_000_000u64, "total": 1_870_000_000_000u64, "percent": 58.6}],
+            "processes": [{"pid": 32300, "user": "ping", "cpu": 97.3, "memory": 28_600_000u64, "status": "running", "name": "python.exe", "command": "python.exe"}]
+        }));
+
+        let backend = TestBackend::new(180, 48);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| render::draw_ui(f, &mut app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let mut rows_text = Vec::new();
+        for y in 0..48 {
+            let mut row = String::new();
+            let mut x = 0u16;
+            while x < 180 {
+                let sym = buf[(x, y)].symbol();
+                row.push_str(sym);
+                let w = unicode_width::UnicodeWidthStr::width(sym).max(1) as u16;
+                x += w;
+            }
+            rows_text.push(row);
+        }
+        let full = rows_text.join("
+");
+        assert!(rows_text[0].contains("F2 工具"), "Top bar clipped F2 工具: {}", rows_text[0]);
+        assert!(full.contains("顯存"), "GPU table clipped 顯存!");
+        assert!(full.contains("488.3 MiB"), "GPU VRAM cell missing/clipped!");
     }
 
     #[test]
