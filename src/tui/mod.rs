@@ -51,14 +51,34 @@ fn hit(rect: Rect, col: u16, row: u16) -> bool {
     col >= rect.x && col < rect.x + rect.width && row >= rect.y && row < rect.y + rect.height
 }
 
+#[cfg(windows)]
+fn init_windows_console() {
+    extern "system" {
+        fn SetConsoleOutputCP(wCodePageID: u32) -> i32;
+        fn SetConsoleCP(wCodePageID: u32) -> i32;
+    }
+    unsafe {
+        let _ = SetConsoleOutputCP(65001);
+        let _ = SetConsoleCP(65001);
+    }
+}
+
 pub fn run_tui(settings: Settings, demo_gpus: usize) -> Result<(), String> {
+    #[cfg(windows)]
+    init_windows_console();
+
     let controller = MonitorController::new(Some(settings.clone()), demo_gpus)?;
     controller.start();
 
     enable_raw_mode().map_err(|e| format!("Failed to enable raw mode: {e}"))?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)
-        .map_err(|e| format!("Failed to enter alternate screen: {e}"))?;
+    execute!(
+        stdout,
+        EnterAlternateScreen,
+        EnableMouseCapture,
+        crossterm::terminal::SetTitle("vital")
+    )
+    .map_err(|e| format!("Failed to enter alternate screen: {e}"))?;
     let _guard = TerminalGuard;
 
     let backend = CrosstermBackend::new(stdout);
@@ -67,10 +87,15 @@ pub fn run_tui(settings: Settings, demo_gpus: usize) -> Result<(), String> {
     app.refresh();
 
     let mut last_tick = Instant::now();
+    let mut needs_redraw = true;
     loop {
-        terminal
-            .draw(|f| draw_ui(f, &mut app))
-            .map_err(|e| format!("Draw error: {e}"))?;
+        if needs_redraw {
+            app.expire_banner();
+            terminal
+                .draw(|f| draw_ui(f, &mut app))
+                .map_err(|e| format!("Draw error: {e}"))?;
+            needs_redraw = false;
+        }
 
         let is_scanning = matches!(app.modal, Modal::DiskUsage(ref d) if d.scanning) || app.swap_clear_running;
         let tick_ms = if app.snapshot.is_none() {
@@ -82,11 +107,30 @@ pub fn run_tui(settings: Settings, demo_gpus: usize) -> Result<(), String> {
         };
         let timeout = Duration::from_millis(tick_ms).saturating_sub(last_tick.elapsed());
         match event::poll(timeout) {
-            Ok(true) => match event::read() {
-                Ok(Event::Key(key)) if key.kind == KeyEventKind::Press => handle_key(&mut app, key),
-                Ok(Event::Mouse(mouse)) => handle_mouse(&mut app, mouse),
-                Ok(_) => {}
-                Err(_) => break,
+            Ok(true) => loop {
+                match event::read() {
+                    Ok(Event::Key(key)) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
+                        handle_key(&mut app, key);
+                        needs_redraw = true;
+                    }
+                    Ok(Event::Mouse(mouse)) => {
+                        if !matches!(mouse.kind, MouseEventKind::Moved) {
+                            handle_mouse(&mut app, mouse);
+                            needs_redraw = true;
+                        }
+                    }
+                    Ok(Event::Resize(_, _)) => {
+                        needs_redraw = true;
+                    }
+                    Ok(_) => {}
+                    Err(_) => {
+                        app.should_quit = true;
+                        break;
+                    }
+                }
+                if app.should_quit || !event::poll(Duration::ZERO).unwrap_or(false) {
+                    break;
+                }
             },
             Ok(false) => {}
             Err(_) => break,
@@ -94,6 +138,7 @@ pub fn run_tui(settings: Settings, demo_gpus: usize) -> Result<(), String> {
         if last_tick.elapsed() >= Duration::from_millis(tick_ms) {
             app.refresh();
             last_tick = Instant::now();
+            needs_redraw = true;
         }
         if app.pending_sudo_swap_clear {
             app.pending_sudo_swap_clear = false;
@@ -101,6 +146,7 @@ pub fn run_tui(settings: Settings, demo_gpus: usize) -> Result<(), String> {
             if authorized {
                 app.start_swap_clear_async();
             }
+            needs_redraw = true;
         }
         if app.should_quit {
             break;
@@ -272,6 +318,7 @@ fn handle_mouse(app: &mut TuiApp, mouse: MouseEvent) {
             if let Some(r) = app.hits.search_box {
                 if hit(r, col, row) {
                     app.search_mode = true;
+                    app.search_cursor = app.search_query.chars().count();
                     return;
                 }
             }
@@ -404,6 +451,7 @@ fn handle_mouse(app: &mut TuiApp, mouse: MouseEvent) {
                                 app.page = Page::Processes;
                             }
                             app.search_mode = true;
+                            app.search_cursor = app.search_query.chars().count();
                         }
                         "lang" => app.toggle_language(),
                         "tools" => app.modal = Modal::Tools { selected: 0 },
@@ -499,6 +547,102 @@ fn close_modal(app: &mut TuiApp) {
     app.modal = Modal::None;
 }
 
+fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map(|(b, _)| b)
+        .unwrap_or_else(|| s.len())
+}
+
+fn prev_word_pos(buf: &str, cursor: usize) -> usize {
+    let chars: Vec<char> = buf.chars().collect();
+    let mut c = cursor.min(chars.len());
+    while c > 0 && chars[c - 1].is_whitespace() { c -= 1; }
+    while c > 0 && !chars[c - 1].is_whitespace() { c -= 1; }
+    c
+}
+
+fn next_word_pos(buf: &str, cursor: usize) -> usize {
+    let chars: Vec<char> = buf.chars().collect();
+    let mut c = cursor.min(chars.len());
+    while c < chars.len() && !chars[c].is_whitespace() { c += 1; }
+    while c < chars.len() && chars[c].is_whitespace() { c += 1; }
+    c
+}
+
+fn handle_text_edit(buf: &mut String, cursor: &mut usize, key: KeyEvent) -> bool {
+    let char_len = buf.chars().count();
+    *cursor = (*cursor).min(char_len);
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+
+    match key.code {
+        KeyCode::Backspace if ctrl => {
+            if *cursor == 0 { return false; }
+            let new_c = prev_word_pos(buf, *cursor);
+            buf.replace_range(char_to_byte_idx(buf, new_c)..char_to_byte_idx(buf, *cursor), "");
+            *cursor = new_c;
+            true
+        }
+        KeyCode::Backspace => {
+            if *cursor == 0 { return false; }
+            buf.replace_range(char_to_byte_idx(buf, *cursor - 1)..char_to_byte_idx(buf, *cursor), "");
+            *cursor -= 1;
+            true
+        }
+        KeyCode::Char('h') | KeyCode::Char('H') if ctrl => {
+            if *cursor == 0 { return false; }
+            buf.replace_range(char_to_byte_idx(buf, *cursor - 1)..char_to_byte_idx(buf, *cursor), "");
+            *cursor -= 1;
+            true
+        }
+        KeyCode::Delete => {
+            if *cursor >= char_len { return false; }
+            buf.replace_range(char_to_byte_idx(buf, *cursor)..char_to_byte_idx(buf, *cursor + 1), "");
+            true
+        }
+        KeyCode::Char('d') | KeyCode::Char('D') if ctrl => {
+            if *cursor >= char_len { return false; }
+            buf.replace_range(char_to_byte_idx(buf, *cursor)..char_to_byte_idx(buf, *cursor + 1), "");
+            true
+        }
+        KeyCode::Left if ctrl => { *cursor = prev_word_pos(buf, *cursor); false }
+        KeyCode::Right if ctrl => { *cursor = next_word_pos(buf, *cursor); false }
+        KeyCode::Left => { if *cursor > 0 { *cursor -= 1; } false }
+        KeyCode::Right => { if *cursor < char_len { *cursor += 1; } false }
+        KeyCode::Home => { *cursor = 0; false }
+        KeyCode::End => { *cursor = char_len; false }
+        KeyCode::Char('a') | KeyCode::Char('A') if ctrl => { *cursor = 0; false }
+        KeyCode::Char('e') | KeyCode::Char('E') if ctrl => { *cursor = char_len; false }
+        KeyCode::Char('u') | KeyCode::Char('U') if ctrl => {
+            if *cursor == 0 { return false; }
+            buf.replace_range(0..char_to_byte_idx(buf, *cursor), "");
+            *cursor = 0;
+            true
+        }
+        KeyCode::Char('k') | KeyCode::Char('K') if ctrl => {
+            if *cursor >= char_len { return false; }
+            buf.truncate(char_to_byte_idx(buf, *cursor));
+            true
+        }
+        KeyCode::Char('w') | KeyCode::Char('W') if ctrl => {
+            if *cursor == 0 { return false; }
+            let new_c = prev_word_pos(buf, *cursor);
+            buf.replace_range(char_to_byte_idx(buf, new_c)..char_to_byte_idx(buf, *cursor), "");
+            *cursor = new_c;
+            true
+        }
+        KeyCode::Char('b') | KeyCode::Char('B') if alt => { *cursor = prev_word_pos(buf, *cursor); false }
+        KeyCode::Char('f') | KeyCode::Char('F') if alt => { *cursor = next_word_pos(buf, *cursor); false }
+        KeyCode::Char(c) if !ctrl && !alt => {
+            buf.insert(char_to_byte_idx(buf, *cursor), c);
+            *cursor += 1;
+            true
+        }
+        _ => false,
+    }
+}
+
 fn handle_key(app: &mut TuiApp, key: KeyEvent) {
     if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C')) {
         if matches!(app.modal, Modal::Command(_)) {
@@ -520,21 +664,26 @@ fn handle_key(app: &mut TuiApp, key: KeyEvent) {
         match key.code {
             KeyCode::Esc => {
                 app.search_query.clear();
+                app.search_cursor = 0;
                 app.search_mode = false;
                 app.proc_selected = 0;
             }
             KeyCode::Enter => {
                 app.search_mode = false;
             }
-            KeyCode::Backspace => {
-                app.search_query.pop();
-                app.proc_selected = 0;
+            KeyCode::Down => {
+                app.search_mode = false;
+                move_selection(app, 1);
             }
-            KeyCode::Char(c) => {
-                app.search_query.push(c);
-                app.proc_selected = 0;
+            KeyCode::Up => {
+                app.search_mode = false;
+                move_selection(app, -1);
             }
-            _ => {}
+            _ => {
+                if handle_text_edit(&mut app.search_query, &mut app.search_cursor, key) {
+                    app.proc_selected = 0;
+                }
+            }
         }
         return;
     }
@@ -567,10 +716,12 @@ fn handle_key(app: &mut TuiApp, key: KeyEvent) {
                 app.page = Page::Processes;
             }
             app.search_mode = true;
+            app.search_cursor = app.search_query.chars().count();
         }
         KeyCode::Esc => {
             app.search_query.clear();
-            app.banner_msg.clear();
+            app.search_cursor = 0;
+            app.clear_banner();
         }
         KeyCode::Char('b') | KeyCode::Char('B') => app.core_by_busy = !app.core_by_busy,
         KeyCode::Char('u') | KeyCode::Char('U') => app.busy_only = !app.busy_only,
@@ -586,11 +737,12 @@ fn handle_key(app: &mut TuiApp, key: KeyEvent) {
             app.tree_mode = !app.tree_mode;
             app.page = Page::Processes;
             app.proc_selected = 0;
-            app.banner_msg = if app.tree_mode {
-                if app.is_zh() { "程序樹" } else { "Process tree" }.into()
+            let msg = if app.tree_mode {
+                if app.is_zh() { "程序樹" } else { "Process tree" }
             } else {
-                if app.is_zh() { "程序清單" } else { "Process list" }.into()
+                if app.is_zh() { "程序清單" } else { "Process list" }
             };
+            app.set_banner(msg);
         }
         KeyCode::Char('l') | KeyCode::Char('L') => app.toggle_language(),
         KeyCode::Char('k') | KeyCode::Char('K') => app.open_kill_confirm(true),
@@ -747,6 +899,13 @@ fn handle_modal_key(app: &mut TuiApp, key: KeyEvent) {
                     }
                 }
             }
+            KeyCode::Char('h') | KeyCode::Char('H') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if d.current != d.root {
+                    if let Some(parent) = d.current.parent() {
+                        app.disk_modal_navigate(parent.to_path_buf(), false);
+                    }
+                }
+            }
             KeyCode::Char('r') => {
                 app.disk_modal_rescan();
             }
@@ -845,17 +1004,11 @@ fn handle_modal_key(app: &mut TuiApp, key: KeyEvent) {
                             s.editing = false;
                         }
                     }
-                    KeyCode::Backspace => {
+                    _ => {
                         if let Modal::Settings(ref mut s) = app.modal {
-                            s.edit_buf.pop();
+                            handle_text_edit(&mut s.edit_buf, &mut s.edit_cursor, key);
                         }
                     }
-                    KeyCode::Char(c) => {
-                        if let Modal::Settings(ref mut s) = app.modal {
-                            s.edit_buf.push(c);
-                        }
-                    }
-                    _ => {}
                 }
             } else {
                 match key.code {
@@ -876,6 +1029,7 @@ fn handle_modal_key(app: &mut TuiApp, key: KeyEvent) {
                             let idx = s.selected;
                             if let Some((_, v)) = s.fields.get(idx) {
                                 s.edit_buf = v.clone();
+                                s.edit_cursor = s.edit_buf.chars().count();
                                 s.editing = true;
                             }
                         }
@@ -1040,6 +1194,7 @@ fn handle_modal_button(app: &mut TuiApp, action_id: &'static str) {
                 let idx = s.selected;
                 if let Some((_, v)) = s.fields.get(idx) {
                     s.edit_buf = v.clone();
+                    s.edit_cursor = s.edit_buf.chars().count();
                     s.editing = true;
                 }
             }
@@ -1100,6 +1255,7 @@ fn handle_modal_row_click(app: &mut TuiApp, idx: usize) {
                         s.fields[idx].1 = next.to_string();
                     } else {
                         s.edit_buf = v.clone();
+                        s.edit_cursor = s.edit_buf.chars().count();
                         s.editing = true;
                     }
                 }
@@ -1411,4 +1567,69 @@ fn copy_command_modal(app: &mut TuiApp) {
         cm.status = msg.clone();
     }
     app.banner_msg = msg;
+}
+
+
+#[cfg(test)]
+mod tui_edit_tests {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    fn key(code: KeyCode, mods: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, mods)
+    }
+
+    #[test]
+    fn test_handle_text_edit_ctrl_h_and_cursor() {
+        let mut buf = String::new();
+        let mut cur = 0usize;
+        for ch in ['a', 'b', 'c', 'd', 'e'] {
+            assert!(handle_text_edit(&mut buf, &mut cur, key(KeyCode::Char(ch), KeyModifiers::NONE)));
+        }
+        assert_eq!(buf, "abcde");
+        assert_eq!(cur, 5);
+
+        // Ctrl+H must delete char before cursor, NOT insert 'h'
+        assert!(handle_text_edit(&mut buf, &mut cur, key(KeyCode::Char('h'), KeyModifiers::CONTROL)));
+        assert_eq!(buf, "abcd");
+        assert_eq!(cur, 4);
+
+        // Left x2, insert 'X', Home, Delete -> "bXcd"
+        assert!(!handle_text_edit(&mut buf, &mut cur, key(KeyCode::Left, KeyModifiers::NONE)));
+        assert!(!handle_text_edit(&mut buf, &mut cur, key(KeyCode::Left, KeyModifiers::NONE)));
+        assert_eq!(cur, 2);
+        assert!(handle_text_edit(&mut buf, &mut cur, key(KeyCode::Char('X'), KeyModifiers::NONE)));
+        assert_eq!(buf, "abXcd");
+        assert!(!handle_text_edit(&mut buf, &mut cur, key(KeyCode::Home, KeyModifiers::NONE)));
+        assert_eq!(cur, 0);
+        assert!(handle_text_edit(&mut buf, &mut cur, key(KeyCode::Delete, KeyModifiers::NONE)));
+        assert_eq!(buf, "bXcd");
+
+        // End, Backspace -> "bXc"
+        assert!(!handle_text_edit(&mut buf, &mut cur, key(KeyCode::End, KeyModifiers::NONE)));
+        assert!(handle_text_edit(&mut buf, &mut cur, key(KeyCode::Backspace, KeyModifiers::NONE)));
+        assert_eq!(buf, "bXc");
+
+        // Unicode (Traditional Chinese)
+        assert!(handle_text_edit(&mut buf, &mut cur, key(KeyCode::Char('測'), KeyModifiers::NONE)));
+        assert!(handle_text_edit(&mut buf, &mut cur, key(KeyCode::Char('試'), KeyModifiers::NONE)));
+        assert!(!handle_text_edit(&mut buf, &mut cur, key(KeyCode::Left, KeyModifiers::NONE)));
+        assert!(handle_text_edit(&mut buf, &mut cur, key(KeyCode::Backspace, KeyModifiers::NONE)));
+        assert_eq!(buf, "bXc試");
+
+        // Ctrl+U clears to start of line
+        assert!(!handle_text_edit(&mut buf, &mut cur, key(KeyCode::End, KeyModifiers::NONE)));
+        assert!(handle_text_edit(&mut buf, &mut cur, key(KeyCode::Char('u'), KeyModifiers::CONTROL)));
+        assert_eq!(buf, "");
+        assert_eq!(cur, 0);
+    }
+
+    #[test]
+    fn test_toggle_language_no_banner() {
+        let settings = Settings::default();
+        let ctrl = MonitorController::new(Some(settings.clone()), 0).unwrap();
+        let mut st = state::TuiApp::new(ctrl, settings);
+        st.toggle_language();
+        assert!(st.banner_msg.is_empty(), "toggle_language must not set banner_msg");
+    }
 }

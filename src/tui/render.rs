@@ -10,6 +10,18 @@ use serde_json::Value;
 
 use crate::formatting::{memory_speed, size};
 
+
+fn format_with_cursor(text: &str, cursor: usize) -> String {
+    let mut out = String::with_capacity(text.len() + 4);
+    let mut placed = false;
+    for (i, ch) in text.chars().enumerate() {
+        if i == cursor { out.push('▌'); placed = true; }
+        out.push(ch);
+    }
+    if !placed { out.push('▌'); }
+    out
+}
+
 fn format_size(v: f64) -> String { size(Some(v)) }
 use crate::tui::modals::draw_modal;
 use crate::tui::state::{HitRegions, Modal, Page, SortBy, TuiApp};
@@ -397,7 +409,12 @@ fn draw_top_bar(f: &mut Frame, app: &mut TuiApp, area: Rect) {
 
     let line = if let Some(ref snap) = app.snapshot {
         let host = clean_str(snap["hostname"].as_str().unwrap_or("localhost"));
-        let os_name = "Linux";
+        let os_name = {
+            let raw = snap["hardware"]["os"].as_str().unwrap_or("");
+            if raw.contains("Windows") { "Windows" }
+            else if raw.contains("macOS") || raw.contains("Darwin") { "macOS" }
+            else { "Linux" }
+        };
         let state = if app.paused {
             t(zh, "已暫停", "Paused")
         } else {
@@ -648,8 +665,8 @@ fn draw_summary_cards(f: &mut Frame, app: &mut TuiApp, area: Rect) {
         let mut bar_spans = memory_meter_spans(mem, bar_w);
         bar_spans.push(Span::styled(format!(" {used_pct:5.1}%"), Style::default().fg(TEXT)));
         let l1 = Line::from(bar_spans);
-        let cache_s = format_size(cached as f64);
-        let shared_s = format_size(shared as f64);
+        let cache_s = if mem["cached"].is_null() && mem["buffers"].is_null() { "—".to_string() } else { format_size(cached as f64) };
+        let shared_s = if mem["shared"].is_null() { "—".to_string() } else { format_size(shared as f64) };
         let full_l2 = format!("Cache {cache_s}  Shared {shared_s}");
         let l2 = if str_width(&full_l2) <= pad_inner.width as usize {
             Line::from(vec![
@@ -1257,7 +1274,7 @@ fn draw_overview_processes(f: &mut Frame, app: &mut TuiApp, area: Rect, zh: bool
     app.hits.search_box = Some(search_rect);
 
     let search_text = if app.search_mode {
-        format!(" {}▌", app.search_query)
+        format!(" {}", format_with_cursor(&app.search_query, app.search_cursor))
     } else if !app.search_query.is_empty() {
         format!(" {}", app.search_query)
     } else {
@@ -1820,7 +1837,7 @@ fn draw_processes_page(f: &mut Frame, app: &mut TuiApp, area: Rect) {
     app.hits.sort_mem_btn = Some(m_btn_rect);
 
     let s_txt = if app.search_mode {
-        format!(" {}▌", app.search_query)
+        format!(" {}", format_with_cursor(&app.search_query, app.search_cursor))
     } else if !app.search_query.is_empty() {
         format!(" {}", app.search_query)
     } else {

@@ -144,6 +144,7 @@ pub struct SettingsModalState {
     pub selected: usize,
     pub editing: bool,
     pub edit_buf: String,
+    pub edit_cursor: usize,
     pub status: String,
 }
 
@@ -202,6 +203,7 @@ pub struct TuiApp {
     pub active_events: Vec<Value>,
     pub search_mode: bool,
     pub search_query: String,
+    pub search_cursor: usize,
     pub sort_by: SortBy,
     pub sort_desc: bool,
     pub tree_mode: bool,
@@ -221,6 +223,7 @@ pub struct TuiApp {
     pub net_tx_hist: VecDeque<f64>,
     pub modal: Modal,
     pub banner_msg: String,
+    pub banner_msg_at: Option<std::time::Instant>,
     pub swap_clear_running: bool,
     pub pending_sudo_swap_clear: bool,
     pub swap_clear_result: Arc<Mutex<Option<Result<(), String>>>>,
@@ -245,6 +248,7 @@ impl TuiApp {
             active_events: Vec::new(),
             search_mode: false,
             search_query: String::new(),
+            search_cursor: 0,
             sort_by: SortBy::Cpu,
             sort_desc: true,
             tree_mode: false,
@@ -264,6 +268,7 @@ impl TuiApp {
             net_tx_hist: VecDeque::with_capacity(90),
             modal: Modal::None,
             banner_msg: String::new(),
+            banner_msg_at: None,
             swap_clear_running: false,
             pending_sudo_swap_clear: false,
             swap_clear_result: Arc::new(Mutex::new(None)),
@@ -284,6 +289,7 @@ impl TuiApp {
     }
 
     pub fn refresh(&mut self) {
+        self.expire_banner();
         // Check async swap clear completion
         if self.swap_clear_running {
             let live_st = self.swap_clear_status.lock().unwrap().clone();
@@ -292,13 +298,14 @@ impl TuiApp {
                     sw.status = live_st;
                 }
             }
-            if let Some(res) = self.swap_clear_result.lock().unwrap().take() {
+            let swap_res = self.swap_clear_result.lock().unwrap().take();
+        if let Some(res) = swap_res {
                 self.swap_clear_running = false;
                 let zh = self.is_zh();
                 match res {
                     Ok(()) => {
                         let msg = if zh { "已完成清除 Swap".to_string() } else { "Swap cleared".to_string() };
-                        self.banner_msg = msg.clone();
+                        self.set_banner(msg.clone());
                         if let Modal::Swap(ref mut sw) = self.modal {
                             sw.status = msg;
                             sw.error = None;
@@ -307,7 +314,7 @@ impl TuiApp {
                         }
                     }
                     Err(e) => {
-                        self.banner_msg = e.clone();
+                        self.set_banner(e.clone());
                         if let Modal::Swap(ref mut sw) = self.modal {
                             sw.error = Some(e);
                             sw.confirm = false;
@@ -568,15 +575,37 @@ impl TuiApp {
         rows.into_iter().nth(idx)
     }
 
+    pub fn set_banner(&mut self, msg: impl Into<String>) {
+        let s = msg.into();
+        if s.is_empty() {
+            self.banner_msg.clear();
+            self.banner_msg_at = None;
+        } else {
+            self.banner_msg = s;
+            self.banner_msg_at = Some(std::time::Instant::now());
+        }
+    }
+
+    pub fn clear_banner(&mut self) {
+        self.banner_msg.clear();
+        self.banner_msg_at = None;
+    }
+
+    pub fn expire_banner(&mut self) -> bool {
+        if let Some(at) = self.banner_msg_at {
+            if at.elapsed() >= std::time::Duration::from_secs(3) {
+                self.banner_msg.clear();
+                self.banner_msg_at = None;
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn toggle_language(&mut self) {
         let next = if self.is_zh() { "en" } else { "zh-TW" };
         self.settings.language = next.to_string();
         let _ = save_settings(&json!({ "language": next }));
-        self.banner_msg = if next == "zh-TW" {
-            "語言已切換為繁體中文".into()
-        } else {
-            "Language switched to English".into()
-        };
     }
 
     pub fn toggle_sort_column(&mut self, col: &str) {
@@ -648,11 +677,8 @@ impl TuiApp {
 
     pub fn open_process_inspect(&mut self) {
         let Some(p) = self.selected_process() else {
-            self.banner_msg = if self.is_zh() {
-                "請先選取程序".into()
-            } else {
-                "Select a process first".into()
-            };
+            let m = if self.is_zh() { "請先選取程序" } else { "Select a process first" };
+            self.set_banner(m);
             return;
         };
         let pid = p["pid"].as_u64().unwrap_or(0) as u32;
@@ -666,7 +692,7 @@ impl TuiApp {
                     status: String::new(),
                 };
             }
-            Err(e) => self.banner_msg = e.to_string(),
+            Err(e) => self.set_banner(e.to_string()),
         }
     }
 
@@ -687,11 +713,8 @@ impl TuiApp {
         };
         let pid = p["pid"].as_u64().unwrap_or(0) as u32;
         if pid <= 1 || pid == std::process::id() {
-            self.banner_msg = if self.is_zh() {
-                format!("無法強制結束 PID {pid}")
-            } else {
-                format!("Cannot kill PID {pid}")
-            };
+            let m = if self.is_zh() { format!("無法強制結束 PID {pid}") } else { format!("Cannot kill PID {pid}") };
+            self.set_banner(m);
             return;
         }
         let ct = p["create_time"].as_f64().unwrap_or(0.0);
@@ -715,13 +738,10 @@ impl TuiApp {
             let action = if force { "kill" } else { "terminate" };
             match control_process(pid, create_time, action, None) {
                 Ok(_) => {
-                    self.banner_msg = if self.is_zh() {
-                        format!("已送出強制結束指令給 PID {pid}")
-                    } else {
-                        format!("Kill sent to PID {pid}")
-                    };
+                    let m = if self.is_zh() { format!("已送出強制結束指令給 PID {pid}") } else { format!("Kill sent to PID {pid}") };
+                    self.set_banner(m);
                 }
-                Err(e) => self.banner_msg = e.to_string(),
+                Err(e) => self.set_banner(e.to_string()),
             }
             self.modal = Modal::None;
         }
@@ -1059,6 +1079,7 @@ impl TuiApp {
             selected: 0,
             editing: false,
             edit_buf: String::new(),
+            edit_cursor: 0,
             status: String::new(),
         });
     }
@@ -1130,10 +1151,7 @@ impl TuiApp {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn();
-        self.banner_msg = if self.is_zh() {
-            format!("網頁已開啟：{url}")
-        } else {
-            format!("Dashboard ready: {url}")
-        };
+        let m = if self.is_zh() { format!("網頁已開啟：{url}") } else { format!("Dashboard ready: {url}") };
+        self.set_banner(m);
     }
 }

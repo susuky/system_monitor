@@ -1544,7 +1544,16 @@ pub fn draw_modal(f: &mut Frame, app: &mut TuiApp, area: Rect) {
                 .take(max_vis)
                 .map(|(i, (k, v))| {
                     let display_val = if st.editing && i == st.selected {
-                        format!("{}▌", st.edit_buf)
+                        {
+                        let mut out = String::with_capacity(st.edit_buf.len() + 4);
+                        let mut placed = false;
+                        for (ci, ch) in st.edit_buf.chars().enumerate() {
+                            if ci == st.edit_cursor { out.push('▌'); placed = true; }
+                            out.push(ch);
+                        }
+                        if !placed { out.push('▌'); }
+                        out
+                    }
                     } else {
                         v.clone()
                     };

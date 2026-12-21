@@ -774,9 +774,9 @@ impl Collector {
             "available": available,
             "used": used,
             "free": free,
-            "cached": 0u64,
-            "buffers": 0u64,
-            "shared": 0u64,
+            "cached": Value::Null,
+            "buffers": Value::Null,
+            "shared": Value::Null,
             "percent": percent,
             "speeds_mts": self.memory_speeds,
             "swap": {
@@ -896,7 +896,16 @@ impl Collector {
 
     #[cfg(windows)]
     fn sample_processes(&mut self) -> Vec<Value> {
-        self.win_sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+        self.win_sys.refresh_processes_specifics(
+            sysinfo::ProcessesToUpdate::All,
+            true,
+            sysinfo::ProcessRefreshKind::nothing()
+                .with_cpu()
+                .with_memory()
+                .with_cmd(sysinfo::UpdateKind::OnlyIfNotSet)
+                .with_exe(sysinfo::UpdateKind::OnlyIfNotSet)
+                .with_user(sysinfo::UpdateKind::OnlyIfNotSet),
+        );
         let mut rows = Vec::new();
         for (pid, proc_) in self.win_sys.processes() {
             let pid_u = pid.as_u32();
