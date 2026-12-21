@@ -78,6 +78,13 @@ pub fn run_tui(settings: Settings, demo_gpus: usize) -> Result<(), String> {
             app.refresh();
             last_tick = Instant::now();
         }
+        if app.pending_sudo_swap_clear {
+            app.pending_sudo_swap_clear = false;
+            let authorized = authorize_sudo_swap_clear(&mut terminal, &mut app);
+            if authorized {
+                app.start_swap_clear_async();
+            }
+        }
         if app.should_quit {
             break;
         }
@@ -102,16 +109,21 @@ fn handle_mouse(app: &mut TuiApp, mouse: MouseEvent) {
         return;
     }
 
-    // Modal mouse interactions
+    // Modal mouse interactions (ALL 10 modals: footer buttons, dialog buttons, table rows)
     if !matches!(app.modal, Modal::None) {
         if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
-            if let Modal::Tools { .. } = app.modal {
-                let items = app.hits.modal_items.clone();
-                for (r, idx) in items {
-                    if hit(r, col, row) {
-                        activate_tool(app, idx);
-                        return;
-                    }
+            let btns = app.hits.modal_buttons.clone();
+            for (r, action_id) in btns {
+                if hit(r, col, row) {
+                    handle_modal_button(app, action_id);
+                    return;
+                }
+            }
+            let rows = app.hits.modal_rows.clone();
+            for (r, idx) in rows {
+                if hit(r, col, row) {
+                    handle_modal_row_click(app, idx);
+                    return;
                 }
             }
         }
@@ -542,7 +554,7 @@ fn handle_modal_key(app: &mut TuiApp, key: KeyEvent) {
         Modal::Swap(ref sw) => {
             if sw.confirm {
                 match key.code {
-                    KeyCode::Char('y') | KeyCode::Char('Y') => app.execute_swap_clear(),
+                    KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => app.execute_swap_clear(),
                     KeyCode::Char('n') | KeyCode::Char('N') => {
                         if let Modal::Swap(ref mut s) = app.modal {
                             s.confirm = false;
@@ -552,12 +564,22 @@ fn handle_modal_key(app: &mut TuiApp, key: KeyEvent) {
                 }
             } else {
                 match key.code {
-                    KeyCode::Char('c') if sw.can_clear => {
+                    KeyCode::Char('c') | KeyCode::Char('C') => app.request_swap_clear(),
+                    KeyCode::Char('r') | KeyCode::Char('R') => app.open_swap_modal(),
+                    KeyCode::Down => {
+                        let count = swap_process_count(app);
                         if let Modal::Swap(ref mut s) = app.modal {
-                            s.confirm = true;
+                            if count > 0 {
+                                s.selected = (s.selected + 1).min(count - 1);
+                            }
                         }
                     }
-                    KeyCode::Char('r') => app.open_swap_modal(),
+                    KeyCode::Up => {
+                        if let Modal::Swap(ref mut s) = app.modal {
+                            s.selected = s.selected.saturating_sub(1);
+                        }
+                    }
+                    KeyCode::Enter => open_selected_swap_command(app),
                     _ => {}
                 }
             }
@@ -567,6 +589,11 @@ fn handle_modal_key(app: &mut TuiApp, key: KeyEvent) {
             KeyCode::Char('2') => update_history_window(app, 1),
             KeyCode::Char('3') => update_history_window(app, 2),
             KeyCode::Char('4') => update_history_window(app, 3),
+            KeyCode::Char('m') | KeyCode::Char('M') => {
+                if let Modal::History(ref mut h) = app.modal {
+                    h.metric_idx = (h.metric_idx + 1) % 5;
+                }
+            }
             KeyCode::Down => {
                 if let Modal::History(ref mut h) = app.modal {
                     h.selected = h.selected.saturating_sub(1);
@@ -582,12 +609,14 @@ fn handle_modal_key(app: &mut TuiApp, key: KeyEvent) {
             _ => {}
         },
         Modal::Alerts(_) => match key.code {
-            KeyCode::Char('f') => {
+            KeyCode::Char('f') | KeyCode::Char('F') => {
                 if let Modal::Alerts(ref mut a) = app.modal {
                     a.active_only = !a.active_only;
                 }
                 app.reload_alerts();
             }
+            KeyCode::Char('r') | KeyCode::Char('R') => app.reload_alerts(),
+            KeyCode::Char('k') | KeyCode::Char('K') | KeyCode::Enter => app.ack_selected_alert(),
             KeyCode::Down => {
                 if let Modal::Alerts(ref mut a) = app.modal {
                     if !a.events.is_empty() {
@@ -600,7 +629,6 @@ fn handle_modal_key(app: &mut TuiApp, key: KeyEvent) {
                     a.selected = a.selected.saturating_sub(1);
                 }
             }
-            KeyCode::Enter => app.ack_selected_alert(),
             _ => {}
         },
         Modal::Settings(ref st) => {
@@ -668,11 +696,11 @@ fn handle_modal_key(app: &mut TuiApp, key: KeyEvent) {
                 };
             }
             KeyCode::Enter => activate_tool(app, selected),
-            KeyCode::Char('d') | KeyCode::Char('D') => activate_tool(app, 0),
-            KeyCode::Char('t') | KeyCode::Char('T') => activate_tool(app, 1),
-            KeyCode::Char('v') | KeyCode::Char('V') => activate_tool(app, 2),
-            KeyCode::Char('h') | KeyCode::Char('H') => activate_tool(app, 3),
-            KeyCode::Char('a') | KeyCode::Char('A') => activate_tool(app, 4),
+            KeyCode::Char('v') | KeyCode::Char('V') => activate_tool(app, 0),
+            KeyCode::Char('h') | KeyCode::Char('H') => activate_tool(app, 1),
+            KeyCode::Char('a') | KeyCode::Char('A') => activate_tool(app, 2),
+            KeyCode::Char('d') | KeyCode::Char('D') => activate_tool(app, 3),
+            KeyCode::Char('t') | KeyCode::Char('T') => activate_tool(app, 4),
             KeyCode::Char('s') | KeyCode::Char('S') => activate_tool(app, 5),
             KeyCode::Char('w') | KeyCode::Char('W') => activate_tool(app, 6),
             KeyCode::Char('?') => activate_tool(app, 7),
@@ -684,17 +712,247 @@ fn handle_modal_key(app: &mut TuiApp, key: KeyEvent) {
 fn activate_tool(app: &mut TuiApp, idx: usize) {
     app.modal = Modal::None;
     match idx {
-        0 => app.open_process_inspect(),
-        1 => {
+        0 => app.open_swap_modal(),
+        1 => app.open_history_modal(),
+        2 => app.open_alerts_modal(),
+        3 => app.open_process_inspect(),
+        4 => {
             app.tree_mode = !app.tree_mode;
             app.page = Page::Processes;
         }
-        2 => app.open_swap_modal(),
-        3 => app.open_history_modal(),
-        4 => app.open_alerts_modal(),
         5 => app.open_settings_modal(),
         6 => app.launch_web_dashboard(),
         _ => app.modal = Modal::Help,
+    }
+}
+
+fn swap_process_count(app: &TuiApp) -> usize {
+    app.snapshot
+        .as_ref()
+        .and_then(|s| s["processes"].as_array())
+        .map(|arr| arr.iter().filter(|p| p["swap"].as_u64().unwrap_or(0) > 0).count())
+        .unwrap_or(0)
+}
+
+fn open_selected_swap_command(app: &mut TuiApp) {
+    let sel = if let Modal::Swap(ref s) = app.modal { s.selected } else { return };
+    let mut procs: Vec<serde_json::Value> = app
+        .snapshot
+        .as_ref()
+        .and_then(|s| s["processes"].as_array())
+        .map(|arr| arr.iter().filter(|p| p["swap"].as_u64().unwrap_or(0) > 0).cloned().collect())
+        .unwrap_or_default();
+    procs.sort_by(|a, b| {
+        b["swap"].as_u64().unwrap_or(0).cmp(&a["swap"].as_u64().unwrap_or(0))
+            .then_with(|| a["pid"].as_u64().unwrap_or(0).cmp(&b["pid"].as_u64().unwrap_or(0)))
+    });
+    if let Some(p) = procs.get(sel) {
+        let pid = p["pid"].as_u64().unwrap_or(0) as u32;
+        let name = p["name"].as_str().unwrap_or("").to_string();
+        let command = p["command"].as_str().filter(|s| !s.is_empty()).unwrap_or(&name).to_string();
+        let ct = p["create_time"].as_f64().unwrap_or(0.0);
+        app.modal = Modal::Command(crate::tui::state::CommandModalState {
+            title: format!("PID {pid} · {name}"),
+            command,
+            cwd: p["cwd"].as_str().map(|s| s.to_string()),
+            script: None,
+            kill_pid: Some(pid),
+            kill_create_time: Some(ct),
+            kill_name: Some(name),
+        });
+    }
+}
+
+fn handle_modal_button(app: &mut TuiApp, action_id: &'static str) {
+    match action_id {
+        "close" | "kill_cancel" | "settings_cancel" => close_modal(app),
+        "cmd_kill" => {
+            if let Modal::Command(ref c) = app.modal.clone() {
+                if let (Some(pid), Some(ct), Some(ref name)) = (c.kill_pid, c.kill_create_time, &c.kill_name) {
+                    app.modal = Modal::KillConfirm {
+                        pid,
+                        create_time: ct,
+                        name: name.clone(),
+                        force: false,
+                    };
+                }
+            }
+        }
+        "kill_confirm" => app.execute_kill(),
+        "swap_refresh" => app.open_swap_modal(),
+        "swap_clear" => app.request_swap_clear(),
+        "swap_confirm_yes" => app.execute_swap_clear(),
+        "swap_confirm_no" => {
+            if let Modal::Swap(ref mut s) = app.modal {
+                s.confirm = false;
+            }
+        }
+        "disk_up" => {
+            if let Modal::DiskUsage(ref d) = app.modal.clone() {
+                if d.current != d.root {
+                    if let Some(parent) = d.current.parent() {
+                        app.disk_modal_navigate(parent.to_path_buf());
+                    }
+                }
+            }
+        }
+        "disk_rescan" => {
+            if let Modal::DiskUsage(ref d) = app.modal.clone() {
+                let cur = d.current.clone();
+                app.disk_modal_navigate(cur);
+            }
+        }
+        "disk_open" => {
+            if let Modal::DiskUsage(ref d) = app.modal.clone() {
+                if let Some(entry) = d.entries.get(d.selected) {
+                    if entry.directory {
+                        app.disk_modal_navigate(PathBuf::from(&entry.path));
+                    }
+                }
+            }
+        }
+        "hist_w0" => update_history_window(app, 0),
+        "hist_w1" => update_history_window(app, 1),
+        "hist_w2" => update_history_window(app, 2),
+        "hist_w3" => update_history_window(app, 3),
+        "hist_metric" => {
+            if let Modal::History(ref mut h) = app.modal {
+                h.metric_idx = (h.metric_idx + 1) % 5;
+            }
+        }
+        "alert_filter" => {
+            if let Modal::Alerts(ref mut a) = app.modal {
+                a.active_only = !a.active_only;
+            }
+            app.reload_alerts();
+        }
+        "alert_ack" => app.ack_selected_alert(),
+        "alert_refresh" => app.reload_alerts(),
+        "settings_save" => app.save_settings_modal(),
+        "settings_edit" => {
+            if let Modal::Settings(ref mut s) = app.modal {
+                let idx = s.selected;
+                if let Some((_, v)) = s.fields.get(idx) {
+                    s.edit_buf = v.clone();
+                    s.editing = true;
+                }
+            }
+        }
+        "proc_refresh" => app.open_process_inspect(),
+        "proc_suspend" => app.execute_inspect_action("suspend", None),
+        "proc_resume" => app.execute_inspect_action("resume", None),
+        "proc_terminate" => app.execute_inspect_action("terminate", None),
+        "proc_kill" => app.execute_inspect_action("kill", None),
+        "proc_prio_low" => app.execute_inspect_action("priority", Some("low")),
+        "proc_prio_normal" => app.execute_inspect_action("priority", Some("normal")),
+        "proc_prio_high" => app.execute_inspect_action("priority", Some("high")),
+        _ => {}
+    }
+}
+
+fn handle_modal_row_click(app: &mut TuiApp, idx: usize) {
+    let now = Instant::now();
+    let is_double = app
+        .last_click_modal
+        .map(|(prev, t)| prev == idx && now.duration_since(t) < Duration::from_millis(450))
+        .unwrap_or(false);
+    app.last_click_modal = Some((idx, now));
+
+    match app.modal {
+        Modal::Tools { .. } => activate_tool(app, idx),
+        Modal::Swap(ref mut sw) => {
+            sw.selected = idx;
+            if is_double {
+                open_selected_swap_command(app);
+            }
+        }
+        Modal::DiskUsage(ref mut d) => {
+            d.selected = idx;
+            if is_double {
+                if let Some(entry) = d.entries.get(idx).cloned() {
+                    if entry.directory {
+                        app.disk_modal_navigate(PathBuf::from(&entry.path));
+                    }
+                }
+            }
+        }
+        Modal::History(ref mut h) => {
+            h.selected = idx;
+        }
+        Modal::Alerts(ref mut a) => {
+            a.selected = idx;
+        }
+        Modal::Settings(ref mut s) => {
+            s.selected = idx;
+            if is_double {
+                if let Some((_, v)) = s.fields.get(idx) {
+                    if v == "true" || v == "false" {
+                        let next = if v == "true" { "false" } else { "true" };
+                        s.fields[idx].1 = next.to_string();
+                    } else if s.fields[idx].0 == "language" {
+                        let next = if v.starts_with("zh") { "en" } else { "zh-TW" };
+                        s.fields[idx].1 = next.to_string();
+                    } else {
+                        s.edit_buf = v.clone();
+                        s.editing = true;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn authorize_sudo_swap_clear(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    app: &mut TuiApp,
+) -> bool {
+    #[cfg(unix)]
+    {
+        let is_root = std::process::Command::new("id")
+            .arg("-u")
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|s| s.trim() == "0")
+            .unwrap_or(false);
+        if is_root {
+            return true;
+        }
+        let _ = disable_raw_mode();
+        let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen, DisableMouseCapture);
+        let _ = terminal.show_cursor();
+        let status = std::process::Command::new("sudo").arg("-v").status();
+        let _ = enable_raw_mode();
+        let _ = execute!(terminal.backend_mut(), EnterAlternateScreen, EnableMouseCapture);
+        let _ = terminal.clear();
+        match status {
+            Ok(s) if s.success() => true,
+            Ok(_) => {
+                let zh = app.is_zh();
+                if let Modal::Swap(ref mut sw) = app.modal {
+                    sw.confirm = false;
+                    sw.error = Some(if zh {
+                        "未取得 sudo 權限。".into()
+                    } else {
+                        "Sudo authentication failed.".into()
+                    });
+                }
+                false
+            }
+            Err(e) => {
+                if let Modal::Swap(ref mut sw) = app.modal {
+                    sw.confirm = false;
+                    sw.error = Some(e.to_string());
+                }
+                false
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (terminal, app);
+        true
     }
 }
 

@@ -50,15 +50,16 @@ pub fn linux_swap_devices(path: Option<&Path>) -> Result<Vec<SwapDevice>, String
         if trimmed.is_empty() {
             continue;
         }
-        let parts: Vec<&str> = trimmed.rsplitn(5, char::is_whitespace).collect();
+        let parts: Vec<&str> = trimmed.split_whitespace().collect();
         if parts.len() < 5 {
             continue;
         }
-        let priority: i64 = parts[0].parse().map_err(|e: std::num::ParseIntError| e.to_string())?;
-        let used_kb: u64 = parts[1].parse().map_err(|e: std::num::ParseIntError| e.to_string())?;
-        let total_kb: u64 = parts[2].parse().map_err(|e: std::num::ParseIntError| e.to_string())?;
-        let kind = parts[3].to_string();
-        let name = unescape_octal(parts[4].trim());
+        let n = parts.len();
+        let priority: i64 = parts[n - 1].parse().map_err(|e: std::num::ParseIntError| e.to_string())?;
+        let used_kb: u64 = parts[n - 2].parse().map_err(|e: std::num::ParseIntError| e.to_string())?;
+        let total_kb: u64 = parts[n - 3].parse().map_err(|e: std::num::ParseIntError| e.to_string())?;
+        let kind = parts[n - 4].to_string();
+        let name = unescape_octal(&parts[..n - 4].join(" "));
         rows.push(SwapDevice {
             name,
             kind,
@@ -227,5 +228,25 @@ pub fn clear_swap<F: FnMut(&str)>(mut progress: F) -> Result<(), String> {
             return Err(err);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn test_linux_swap_devices_parses_tabs_and_spaces() {
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        writeln!(f, "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority").unwrap();
+        writeln!(f, "/swap-128g.img                          file\t\t134217728\t5356360\t\t-1").unwrap();
+        let devs = linux_swap_devices(Some(f.path())).unwrap();
+        assert_eq!(devs.len(), 1);
+        assert_eq!(devs[0].name, "/swap-128g.img");
+        assert_eq!(devs[0].kind, "file");
+        assert_eq!(devs[0].total, 134217728 * 1024);
+        assert_eq!(devs[0].used, 5356360 * 1024);
+        assert_eq!(devs[0].priority, Some(-1));
     }
 }

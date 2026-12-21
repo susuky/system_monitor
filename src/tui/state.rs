@@ -81,6 +81,8 @@ pub struct HitRegions {
     pub net_proc_rows: Vec<(Rect, usize)>,
     pub storage_fs_rows: Vec<(Rect, String)>,
     pub modal_items: Vec<(Rect, usize)>,
+    pub modal_buttons: Vec<(Rect, &'static str)>,
+    pub modal_rows: Vec<(Rect, usize)>,
 }
 
 #[derive(Debug, Clone)]
@@ -100,6 +102,7 @@ pub struct SwapModalState {
     pub devices: Vec<SwapDevice>,
     pub can_clear: bool,
     pub confirm: bool,
+    pub selected: usize,
     pub status: String,
     pub error: Option<String>,
 }
@@ -107,6 +110,7 @@ pub struct SwapModalState {
 #[derive(Debug, Clone)]
 pub struct HistoryModalState {
     pub window_idx: usize, // 0=1h, 1=6h, 2=24h, 3=7d
+    pub metric_idx: usize, // 0=cpu, 1=memory, 2=gpu, 3=gpu_memory, 4=temperature
     pub points: Vec<Value>,
     pub selected: usize,
     pub peak_snapshot: Option<Value>,
@@ -197,6 +201,10 @@ pub struct TuiApp {
     pub modal: Modal,
     pub banner_msg: String,
     pub swap_clear_running: bool,
+    pub pending_sudo_swap_clear: bool,
+    pub swap_clear_result: Arc<Mutex<Option<Result<(), String>>>>,
+    pub swap_clear_status: Arc<Mutex<String>>,
+    pub last_click_modal: Option<(usize, std::time::Instant)>,
     pub should_quit: bool,
     pub hits: HitRegions,
     pub last_click_proc: Option<usize>,
@@ -236,6 +244,10 @@ impl TuiApp {
             modal: Modal::None,
             banner_msg: String::new(),
             swap_clear_running: false,
+            pending_sudo_swap_clear: false,
+            swap_clear_result: Arc::new(Mutex::new(None)),
+            swap_clear_status: Arc::new(Mutex::new(String::new())),
+            last_click_modal: None,
             should_quit: false,
             hits: HitRegions::default(),
             last_click_proc: None,
@@ -251,6 +263,38 @@ impl TuiApp {
     }
 
     pub fn refresh(&mut self) {
+        // Check async swap clear completion
+        if self.swap_clear_running {
+            let live_st = self.swap_clear_status.lock().unwrap().clone();
+            if let Modal::Swap(ref mut sw) = self.modal {
+                if !live_st.is_empty() {
+                    sw.status = live_st;
+                }
+            }
+            if let Some(res) = self.swap_clear_result.lock().unwrap().take() {
+                self.swap_clear_running = false;
+                let zh = self.is_zh();
+                match res {
+                    Ok(()) => {
+                        let msg = if zh { "已完成清除 Swap".to_string() } else { "Swap cleared".to_string() };
+                        self.banner_msg = msg.clone();
+                        if let Modal::Swap(ref mut sw) = self.modal {
+                            sw.status = msg;
+                            sw.error = None;
+                            sw.confirm = false;
+                            sw.devices = swap_devices().unwrap_or_default();
+                        }
+                    }
+                    Err(e) => {
+                        self.banner_msg = e.clone();
+                        if let Modal::Swap(ref mut sw) = self.modal {
+                            sw.error = Some(e);
+                            sw.confirm = false;
+                        }
+                    }
+                }
+            }
+        }
         // Check async disk usage scan completion
         if let Modal::DiskUsage(ref mut d) = self.modal {
             if d.scanning {
@@ -703,37 +747,94 @@ impl TuiApp {
                 enough_memory(mem_avail, swap_used, mem_total)
             })
             .unwrap_or(false);
+        let status = if self.swap_clear_running {
+            self.swap_clear_status.lock().unwrap().clone()
+        } else {
+            String::new()
+        };
+        let prev_sel = if let Modal::Swap(ref s) = self.modal { s.selected } else { 0 };
         self.modal = Modal::Swap(SwapModalState {
             devices,
             can_clear,
             confirm: false,
-            status: String::new(),
+            selected: prev_sel,
+            status,
             error: None,
         });
     }
 
-    pub fn execute_swap_clear(&mut self) {
-        if let Modal::Swap(ref mut sw) = self.modal {
-            self.swap_clear_running = true;
-            match clear_swap(|_| {}) {
-                Ok(()) => {
-                    sw.status = "Swap cleared".into();
-                    sw.error = None;
-                    sw.confirm = false;
-                    sw.devices = swap_devices().unwrap_or_default();
-                }
-                Err(e) => {
-                    sw.error = Some(e);
-                    sw.confirm = false;
-                }
-            }
-            self.swap_clear_running = false;
+    pub fn request_swap_clear(&mut self) {
+        if self.swap_clear_running {
+            return;
         }
+        let zh = self.is_zh();
+        let (used, avail, total) = self
+            .snapshot
+            .as_ref()
+            .map(|s| (
+                s["memory"]["swap"]["used"].as_u64().unwrap_or(0),
+                s["memory"]["available"].as_u64().unwrap_or(0),
+                s["memory"]["total"].as_u64().unwrap_or(0),
+            ))
+            .unwrap_or((0, 0, 0));
+        if let Modal::Swap(ref mut sw) = self.modal {
+            if used == 0 {
+                sw.status = if zh { "目前沒有 Swap 資料。".into() } else { "No swap pages to clear.".into() };
+                sw.error = None;
+                return;
+            }
+            if !enough_memory(avail, used, total) {
+                sw.can_clear = false;
+                sw.error = Some(if zh {
+                    "可用 RAM 不足，暫時無法清除 Swap。".into()
+                } else {
+                    "Not enough available RAM to clear swap.".into()
+                });
+                return;
+            }
+            sw.can_clear = true;
+            sw.error = None;
+            sw.confirm = true;
+        }
+    }
+
+    pub fn start_swap_clear_async(&mut self) {
+        if self.swap_clear_running {
+            return;
+        }
+        let zh = self.is_zh();
+        self.swap_clear_running = true;
+        *self.swap_clear_result.lock().unwrap() = None;
+        let init_msg = if zh { "正在清除 Swap…".to_string() } else { "Clearing swap…".to_string() };
+        *self.swap_clear_status.lock().unwrap() = init_msg.clone();
+        if let Modal::Swap(ref mut sw) = self.modal {
+            sw.confirm = false;
+            sw.error = None;
+            sw.status = init_msg;
+        }
+        let res_slot = self.swap_clear_result.clone();
+        let st_slot = self.swap_clear_status.clone();
+        thread::spawn(move || {
+            let r = clear_swap(|phase| {
+                let msg = match phase {
+                    "swapoff" => if zh { "正在停用 Swap 並將頁面搬回 RAM… (swapoff -a)" } else { "Moving swap pages back to RAM… (swapoff -a)" },
+                    "swapon" => if zh { "正在重新啟用 Swap… (swapon -a)" } else { "Re-enabling swap… (swapon -a)" },
+                    _ => phase,
+                };
+                *st_slot.lock().unwrap() = msg.to_string();
+            });
+            *res_slot.lock().unwrap() = Some(r);
+        });
+    }
+
+    pub fn execute_swap_clear(&mut self) {
+        self.pending_sudo_swap_clear = true;
     }
 
     pub fn open_history_modal(&mut self) {
         let mut st = HistoryModalState {
             window_idx: 0,
+            metric_idx: 0,
             points: Vec::new(),
             selected: 0,
             peak_snapshot: None,
