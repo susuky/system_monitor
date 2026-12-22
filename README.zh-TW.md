@@ -432,31 +432,50 @@ Windows 的 CPU 使用率支援單一處理器群組，通常最多 64 個邏輯
 
 Windows 的 NVIDIA GPU 數值來自驅動程式的 NVML。NVML 有提供的逐程序顯存會照常顯示；WDDM 下未提供時顯示 `—`，JSON 為 `null`。逐程序 GPU 使用率取決於驅動程式。[NVML 程序記憶體](https://docs.nvidia.com/deploy/nvml-api/latest/api/structnvmlProcessInfo__t.html)
 
-## Linux 與 WSL2 效能量測
+## 效能與基準測試
 
-以下是加入持續歷史與網頁前的終端介面量測，使用未開 profiler 的 `benchmark.py`，CPU 以單一邏輯核心為 100%。各平台皆使用真實 PTY、每秒更新與 160 × 44 終端機；每頁暖機 5 秒，Linux PC 與 Orin 量測 30 秒，WSL2 量測 20 秒。
+系統監控的資源開銷會隨硬體規格、作業系統與執行中程序數大幅變化，因此以下列出完整的測試環境與量測方式，方便對照自身機器狀況。
 
-| 平台 | 程序數 | 概覽 CPU | 程序頁 CPU | RSS |
+### 測試環境
+
+| 環境 | 作業系統 / 核心 | CPU | 記憶體 | GPU | 測試時程序數 | 執行檔大小 |
+| --- | --- | --- | ---: | --- | ---: | ---: |
+| **Linux 工作站** | Ubuntu 24.04.2 LTS（Linux 7.0） | AMD Ryzen Threadripper PRO 7965WX（24 核 / 48 執行緒） | 503 GiB | NVIDIA RTX 5090（32 GiB，NVML） | 1,333 | 7.16 MiB |
+| **Windows 11 桌機** | Windows 11 家用版（Build 26300） | Intel Core i9-13900KF（24 核 / 32 執行緒） | 63.8 GiB | NVIDIA RTX 4090（NVML + PDH） | 404 | 6.76 MiB |
+
+### 量測方式
+
+- **CPU% 定義**：`100%` 代表**吃滿單一邏輯核心**（例如 `10%` ≈ 每秒耗費 `100 ms` CPU 時間，與總核心數無關）。
+- **穩態量測**：更新間隔 `1 秒`（`-i 1`），先暖機 2 秒後連續量測 10 秒穩態；記憶體取峰值常駐記憶體（Linux 為 `RSS`，Windows 為 `WorkingSet64`）。
+- **TUI 量測**：在真實終端環境下執行（Linux 為 `120 × 40` PTY；Windows 11 為原生主控台視窗）。
+- **單次輸出（`--once` / `--json --once`）**：連續執行 5 次取中位數耗時，包含計算即時 CPU 與網路速率所需的初次取樣暖機間隔。
+
+### Rust `v0.3.1` 實測數據（Linux 與 Windows）
+
+| 模式（`-i 1`） | Linux 工作站（1,333 程序） | Windows 11 桌機（404 程序） |
+| --- | --- | --- |
+| **終端介面（TUI）** | 10.03% CPU（100.3 ms/s）· 40.26 MiB | 15.13% CPU（151.3 ms/s）· 49.62 MiB |
+| **網頁儀表板（`--web`）** | 8.90% CPU（89.0 ms/s）· 34.66 MiB | 11.86% CPU（118.6 ms/s）· 50.23 MiB |
+| **背景代理（`--agent`）** | 7.80% CPU（78.0 ms/s）· 30.29 MiB | 13.81% CPU（138.1 ms/s）· 45.87 MiB |
+| **單次摘要（`--once`）** | 中位數 453.0 ms | 中位數 803.1 ms |
+| **單次 JSON（`--json --once`）** | 中位數 463.5 ms（503.5 KiB） | 中位數 843.1 ms（171.6 KiB） |
+
+> **補充說明**：
+> - 在 Linux 上，TUI 畫面重繪相較 `--agent` 僅增加 **+2.23% CPU（22.3 ms/s）** 與 **+10.0 MiB 記憶體**；其餘耗時主要來自核心 `/proc` 掃描與 NVML 系統呼叫。
+> - 在 Windows 上，逐程序 CPU、網路與 GPU 指標需透過 Windows OS API（PDH / IP Helper / NVML）查詢，單次系統呼叫成本高於 Linux `/proc`，但整體仍維持在單核約 12–15% 與 ~46–50 MiB 記憶體內。
+
+### Rust 版 vs. 舊 Python 版對比（同一台 Linux 工作站，`-i 1`）
+
+於同一台 Threadripper PRO 7965WX 工作站實測（Rust 版測試時程序數還比舊 Python 版多出約 14%）：
+
+| 指標 | 舊 Python（優化前，1,165 程序） | 舊 Python（快取優化後，1,165 程序） | Rust `v0.3.1`（1,333 程序） | 相較舊 Python（優化前） |
 | --- | ---: | ---: | ---: | ---: |
-| Linux PC，48 執行緒 | 1,249 | 7.00% | 6.87% | 73.1–79.8 MiB |
-| Orin NX，8 核心 | 311 | 6.03% | 5.47% | 49.1–50.6 MiB |
-| Orin Nano，6 核心 | 300 | 9.77% | 8.60% | 48.7–50.3 MiB |
-| WSL2 PC，32 執行緒 | 67 | 1.95% | 1.45% | 76.3–76.7 MiB |
+| **TUI CPU / 記憶體** | ~22% / 80.0 MiB | — | **10.03% / 40.26 MiB** | **CPU -54% · 記憶體 -50%** |
+| **`--agent` CPU / 記憶體** | 17.1% / 42.8 MiB | 10.7% / — | **7.80% / 30.29 MiB** | **CPU -54% · 記憶體 -29%** |
+| **`--web` CPU / 記憶體** | 15.8% / 51.9 MiB | 9.7% / — | **8.90% / 34.66 MiB** | **CPU -44% · 記憶體 -33%** |
+| **Windows 單一執行檔大小** | 16.68 MB（PyInstaller） | 16.68 MB | **6.76 MiB** | **體積 -59%** |
 
-程序數、核心數、GPU 驅動、終端機尺寸與硬體速度會影響開銷。可在自己的環境執行相同量測：
-
-```bash
-.venv/bin/python scripts/benchmark.py
-```
-
-腳本預設量測每頁 30 秒，可用 `--seconds 20` 調整；輸出包含資料採集的 CPU 時間、程序數、介面 CPU 用量與 RSS。
-
-若要定位 CPU 花在哪裡，可在真實 PTY 分別量測 UI 與採集執行緒：
-
-```bash
-.venv/bin/python scripts/profile_runtime.py --output artifacts/profile-ui --profile ui
-.venv/bin/python scripts/profile_runtime.py --output artifacts/profile-collector --profile collector
-```
+實際開銷會隨程序數、核心數、GPU 驅動、終端機尺寸與更新頻率（`-i`）變動。若在低功耗裝置（如 Raspberry Pi、Jetson）上希望進一步降低背景負載，可調大更新間隔（例如 `vital -i 2` 或 `vital --agent -i 2`）。
 
 ## Copyright
 

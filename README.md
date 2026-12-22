@@ -432,31 +432,50 @@ Windows CPU utilization support covers a single processor group, typically up to
 
 Windows NVIDIA GPU readings use the driver's NVML library. Vital preserves valid per-process VRAM readings returned by NVML. When NVML does not provide per-process VRAM under WDDM, Vital shows `—`, or `null` in JSON. Per-process GPU usage depends on the driver. [NVML process memory](https://docs.nvidia.com/deploy/nvml-api/latest/api/structnvmlProcessInfo__t.html)
 
-## Profiling on Linux and WSL2
+## Performance & Benchmarks
 
-These terminal measurements were captured before persistent history and the web dashboard were added. They use `benchmark.py` without a profiler, with one logical core equal to 100% CPU. All platforms used a real PTY, a one-second refresh interval, and a 160 × 44 terminal. Each tab had a five-second warmup, followed by 30 seconds of measurement on Linux PC and Orin, or 20 seconds on WSL2.
+Because monitoring overhead depends heavily on hardware, OS, and the number of running processes, the measurements below list the full machine specifications and methodology.
 
-| Platform | Processes | Overview CPU | Processes tab CPU | RSS |
+### Test Environments
+
+| Environment | OS / Kernel | CPU | RAM | GPU | Active Processes | Binary Size |
+| --- | --- | --- | ---: | --- | ---: | ---: |
+| **Linux Workstation** | Ubuntu 24.04.2 LTS (Linux 7.0) | AMD Ryzen Threadripper PRO 7965WX (24C / 48T) | 503 GiB | NVIDIA RTX 5090 (32 GiB, NVML) | 1,333 | 7.16 MiB |
+| **Windows 11 Desktop** | Windows 11 Home (Build 26300) | Intel Core i9-13900KF (24C / 32T) | 63.8 GiB | NVIDIA RTX 4090 (NVML + PDH) | 404 | 6.76 MiB |
+
+### Methodology
+
+- **CPU% scale**: `100%` equals **one full logical CPU core** (so `10%` ≈ `100 ms` of CPU time per second, regardless of total core count).
+- **Steady-state runs**: `1s` refresh interval (`-i 1`), 2-second warmup followed by 10 seconds of steady-state sampling. Memory is peak resident memory (`RSS` on Linux, `WorkingSet64` on Windows).
+- **TUI runs**: Measured in a real terminal (`120 × 40` PTY on Linux; native Windows console on Windows 11).
+- **One-shot runs (`--once` / `--json --once`)**: Median wall-clock time across 5 runs, including the initial delta window required to measure live CPU and network rates.
+
+### Rust `v0.3.1` Results (Linux & Windows)
+
+| Mode (`-i 1`) | Linux Workstation (1,333 procs) | Windows 11 Desktop (404 procs) |
+| --- | --- | --- |
+| **Terminal UI (TUI)** | 10.03% CPU (100.3 ms/s) · 40.26 MiB | 15.13% CPU (151.3 ms/s) · 49.62 MiB |
+| **Web Dashboard (`--web`)** | 8.90% CPU (89.0 ms/s) · 34.66 MiB | 11.86% CPU (118.6 ms/s) · 50.23 MiB |
+| **Agent (`--agent`)** | 7.80% CPU (78.0 ms/s) · 30.29 MiB | 13.81% CPU (138.1 ms/s) · 45.87 MiB |
+| **One-shot (`--once`)** | 453.0 ms median | 803.1 ms median |
+| **JSON One-shot (`--json --once`)** | 463.5 ms median (503.5 KiB) | 843.1 ms median (171.6 KiB) |
+
+> **Notes**:
+> - On Linux, the incremental cost of rendering the full TUI on top of `--agent` is only **+2.23% CPU (22.3 ms/s)** and **+10.0 MiB RAM**; most remaining CPU time is spent in kernel `/proc` and NVML calls.
+> - On Windows, per-process CPU, network, and GPU telemetry queries Windows OS APIs (PDH / IP Helper / NVML), which have higher per-call overhead than `/proc` on Linux, while still staying around ~12–15% of a single core and ~46–50 MiB RAM.
+
+### Rust vs. Legacy Python (Same Linux Workstation, `-i 1`)
+
+Measured on the same Threadripper PRO 7965WX workstation (the Rust test even ran under a higher process load of 1,333 vs. 1,165 processes):
+
+| Metric | Legacy Python (original, 1,165 procs) | Legacy Python (cached, 1,165 procs) | Rust `v0.3.1` (1,333 procs) | vs. Original Python |
 | --- | ---: | ---: | ---: | ---: |
-| Linux PC, 48 threads | 1,249 | 7.00% | 6.87% | 73.1–79.8 MiB |
-| Orin NX, 8 cores | 311 | 6.03% | 5.47% | 49.1–50.6 MiB |
-| Orin Nano, 6 cores | 300 | 9.77% | 8.60% | 48.7–50.3 MiB |
-| WSL2 PC, 32 threads | 67 | 1.95% | 1.45% | 76.3–76.7 MiB |
+| **TUI CPU / RAM** | ~22% / 80.0 MiB | — | **10.03% / 40.26 MiB** | **-54% CPU · -50% RAM** |
+| **`--agent` CPU / RAM** | 17.1% / 42.8 MiB | 10.7% / — | **7.80% / 30.29 MiB** | **-54% CPU · -29% RAM** |
+| **`--web` CPU / RAM** | 15.8% / 51.9 MiB | 9.7% / — | **8.90% / 34.66 MiB** | **-44% CPU · -33% RAM** |
+| **Windows Standalone Binary** | 16.68 MB (PyInstaller) | 16.68 MB | **6.76 MiB** | **-59% size** |
 
-Overhead varies with process count, core count, GPU driver, terminal size, and hardware speed. To measure it on your system:
-
-```bash
-.venv/bin/python scripts/benchmark.py
-```
-
-The script measures each tab for 30 seconds by default; use `--seconds 20` to change the duration. Its output includes collector CPU time, process count, TUI CPU usage, and RSS.
-
-To locate CPU bottlenecks, profile the UI and collector threads separately in a real PTY:
-
-```bash
-.venv/bin/python scripts/profile_runtime.py --output artifacts/profile-ui --profile ui
-.venv/bin/python scripts/profile_runtime.py --output artifacts/profile-collector --profile collector
-```
+Overhead scales with process count, core count, GPU driver, terminal size, and refresh interval (`-i`). If you want lower background overhead on low-power machines (such as Raspberry Pi or Jetson), increase the refresh interval (e.g. `vital -i 2` or `vital --agent -i 2`).
 
 ## Copyright
 
