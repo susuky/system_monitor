@@ -583,7 +583,6 @@ fn handle_mouse(app: &mut TuiApp, mouse: MouseEvent) {
             for (r, p) in tabs {
                 if hit(r, col, row) {
                     app.page = p;
-                    app.last_click_proc = None;
                     return;
                 }
             }
@@ -642,18 +641,13 @@ fn handle_mouse(app: &mut TuiApp, mouse: MouseEvent) {
                 }
             }
 
-            // 7. Process table rows (1st click selects, 2nd click on same row opens CommandScreen)
+            // 7. Process table rows -> single click selects and opens CommandScreen
             let proc_rows = app.hits.proc_rows.clone();
             for (r, idx) in proc_rows {
                 if hit(r, col, row) {
-                    if app.last_click_proc == Some(idx) && app.proc_selected == idx {
-                        if let Some(p) = app.visible_processes().get(idx).cloned() {
-                            app.open_command_modal(&p, None, true);
-                        }
-                        app.last_click_proc = None;
-                    } else {
-                        app.proc_selected = idx;
-                        app.last_click_proc = Some(idx);
+                    app.proc_selected = idx;
+                    if let Some(p) = app.visible_processes().get(idx).cloned() {
+                        app.open_command_modal(&p, None, true);
                     }
                     return;
                 }
@@ -675,41 +669,31 @@ fn handle_mouse(app: &mut TuiApp, mouse: MouseEvent) {
                 }
             }
 
-            // 9. GPU process rows (1st click selects, 2nd click opens CommandScreen)
+            // 9. GPU process rows -> single click selects and opens CommandScreen
             let gp_rows = app.hits.gpu_proc_rows.clone();
             for (r, idx) in gp_rows {
                 if hit(r, col, row) {
-                    if app.page == Page::Overview || (app.last_click_proc == Some(100000 + idx) && app.gpu_proc_selected == idx) {
-                        let rows = app.gpu_process_rows();
-                        if let Some((gname, p)) = rows.get(idx) {
-                            app.open_command_modal(p, Some(gname.clone()), true);
-                        }
-                        app.last_click_proc = None;
-                    } else {
-                        app.gpu_proc_selected = idx;
-                        app.last_click_proc = Some(100000 + idx);
+                    app.gpu_proc_selected = idx;
+                    let rows = app.gpu_process_rows();
+                    if let Some((gname, p)) = rows.get(idx) {
+                        app.open_command_modal(p, Some(*gname), true);
                     }
                     return;
                 }
             }
 
-            // 10. Network process rows (1st click selects, 2nd click opens CommandScreen)
+            // 10. Network process rows -> single click opens CommandScreen
             let net_rows = app.hits.net_proc_rows.clone();
             for (r, idx) in net_rows {
                 if hit(r, col, row) {
-                    let net_p = app
+                    if let Some(p) = app
                         .snapshot
                         .as_ref()
                         .and_then(|s| s["network"]["processes"].as_array())
                         .and_then(|arr| arr.get(idx))
-                        .cloned();
-                    if app.page == Page::Overview || app.last_click_proc == Some(200000 + idx) {
-                        if let Some(p) = net_p {
-                            app.open_command_modal(&p, None, false);
-                        }
-                        app.last_click_proc = None;
-                    } else {
-                        app.last_click_proc = Some(200000 + idx);
+                        .cloned()
+                    {
+                        app.open_command_modal(&p, None, false);
                     }
                     return;
                 }
@@ -1398,26 +1382,7 @@ fn open_selected_swap_command(app: &mut TuiApp) {
             .then_with(|| a["pid"].as_u64().unwrap_or(0).cmp(&b["pid"].as_u64().unwrap_or(0)))
     });
     if let Some(p) = procs.get(sel) {
-        let pid = p["pid"].as_u64().unwrap_or(0) as u32;
-        let name = p["name"].as_str().unwrap_or("").to_string();
-        let command = p["command"].as_str().filter(|s| !s.is_empty()).unwrap_or(&name).to_string();
-        let ct = p["create_time"].as_f64().unwrap_or(0.0);
-        app.modal = Modal::Command(crate::tui::state::CommandModalState {
-            title: format!("PID {pid} · {name}"),
-            command,
-            cwd: p["cwd"].as_str().map(|s| s.to_string()),
-            script: None,
-            kill_pid: Some(pid),
-            kill_create_time: Some(ct),
-            kill_name: Some(name),
-            scroll: 0,
-            status: String::new(),
-            sel_anchor: None,
-            sel_end: None,
-            selecting: false,
-            wrapped_lines: Vec::new(),
-            text_area: ratatui::layout::Rect::default(),
-        });
+        app.open_command_modal(p, None, true);
     }
 }
 
@@ -1978,5 +1943,71 @@ mod tui_edit_tests {
         let mut st = state::TuiApp::new(ctrl, settings);
         st.toggle_language();
         assert!(st.banner_msg.is_empty(), "toggle_language must not set banner_msg");
+    }
+
+    #[test]
+    fn test_process_row_single_click_opens_command_modal() {
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        use serde_json::json;
+
+        let settings = Settings::default();
+        let ctrl = MonitorController::new(Some(settings.clone()), 0).unwrap();
+        let mut app = state::TuiApp::new(ctrl, settings);
+        app.snapshot = Some(json!({
+            "hostname": "test", "timestamp": 1797876000.0, "uptime": 100.0,
+            "hardware": {"os": "Linux", "cpu_model": "CPU", "physical_cores": 4, "logical_cores": 8},
+            "cpu": {"percent": 20.0, "physical": 4, "logical": 8, "frequency_mhz": 3000.0, "per_core": [10.0, 20.0], "core_ids": [0, 1], "times": {"user": 10.0, "system": 5.0, "iowait": 0.0}},
+            "memory": {"used": 1_000_000_000u64, "total": 8_000_000_000u64, "percent": 12.5, "swap": {"used": 0u64, "total": 0u64, "percent": 0.0}},
+            "network": {"recv_bps": 0.0, "send_bps": 0.0, "processes": [], "interfaces": []},
+            "gpu": {"status": "OK", "devices": [{
+                "index": 0, "name": "GPU 0", "utilization": 50.0,
+                "memory_used": 1_000_000_000u64, "memory_total": 8_000_000_000u64, "memory_percent": 12.5,
+                "processes": [
+                    {"pid": 101, "name": "low_gpu", "gpu_utilization": 5.0, "cpu_percent": 1.0, "memory": 100_000_000u64, "command": "low_gpu --arg"},
+                    {"pid": 202, "name": "high_gpu", "gpu_utilization": 80.0, "cpu_percent": 2.0, "memory": 500_000_000u64, "command": "high_gpu --run"}
+                ]
+            }]},
+            "disks": [],
+            "processes": [
+                {"pid": 1001, "user": "nvidia", "cpu": 90.0, "memory": 200_000_000u64, "status": "running", "name": "alpha", "command": "alpha --first"},
+                {"pid": 1002, "user": "nvidia", "cpu": 50.0, "memory": 100_000_000u64, "status": "sleeping", "name": "beta", "command": "beta --second"}
+            ]
+        }));
+
+        let backend = TestBackend::new(160, 44);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| render::draw_ui(f, &mut app)).unwrap();
+
+        let (rect, idx) = app.hits.proc_rows[1];
+        assert_eq!(idx, 1);
+        handle_mouse(&mut app, MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: rect.x + 1, row: rect.y, modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.proc_selected, 1);
+        match &app.modal {
+            Modal::Command(cm) => {
+                assert!(cm.title.contains("1002"));
+                assert_eq!(cm.command, "beta --second");
+            }
+            other => panic!("expected Modal::Command on single click, got {:?}", other),
+        }
+
+        app.modal = Modal::None;
+        let (grect, gidx) = app.hits.gpu_proc_rows[0];
+        assert_eq!(gidx, 0);
+        handle_mouse(&mut app, MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: grect.x + 1, row: grect.y, modifiers: KeyModifiers::NONE,
+        });
+        match &app.modal {
+            Modal::Command(cm) => {
+                assert!(cm.title.contains("202"));
+                assert_eq!(cm.command, "high_gpu --run");
+            }
+            other => panic!("expected Modal::Command on GPU click, got {:?}", other),
+        }
     }
 }

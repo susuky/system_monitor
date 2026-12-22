@@ -23,20 +23,15 @@ fn now_unix() -> f64 {
 }
 
 pub fn ssh_argv(host: &FleetHost) -> Vec<String> {
-    let mut executable = "ssh".to_string();
     #[cfg(windows)]
-    {
-        if let Ok(pf) = std::env::var("ProgramFiles") {
-            let git_ssh = std::path::PathBuf::from(pf)
-                .join("Git")
-                .join("usr")
-                .join("bin")
-                .join("ssh.exe");
-            if git_ssh.is_file() {
-                executable = git_ssh.to_string_lossy().to_string();
-            }
-        }
-    }
+    let executable = std::env::var("ProgramFiles")
+        .ok()
+        .map(|pf| std::path::PathBuf::from(pf).join("Git").join("usr").join("bin").join("ssh.exe"))
+        .filter(|path| path.is_file())
+        .map(|path| path.to_string_lossy().to_string())
+        .unwrap_or_else(|| "ssh".to_string());
+    #[cfg(not(windows))]
+    let executable = "ssh".to_string();
     vec![
         executable,
         "-T".into(),

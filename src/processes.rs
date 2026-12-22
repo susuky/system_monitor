@@ -273,6 +273,40 @@ fn verify_linux_process(pid: u32, expected_create_time: f64, boot_time: f64, clk
     Ok(stat)
 }
 
+pub fn process_location(pid: u32) -> (Option<String>, Option<String>) {
+    #[cfg(target_os = "linux")]
+    {
+        let cwd = fs::read_link(format!("/proc/{pid}/cwd")).ok().map(|p| p.to_string_lossy().into_owned());
+        let cmdline_bytes = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        let argv: Vec<String> = cmdline_bytes
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .collect();
+        let script = absolute_script_path(cwd.as_deref(), &argv);
+        (cwd, script)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut sys = sysinfo::System::new();
+        let target = sysinfo::Pid::from_u32(pid);
+        sys.refresh_processes_specifics(
+            sysinfo::ProcessesToUpdate::Some(&[target]),
+            true,
+            sysinfo::ProcessRefreshKind::nothing()
+                .with_cmd(sysinfo::UpdateKind::Always)
+                .with_cwd(sysinfo::UpdateKind::Always),
+        );
+        if let Some(proc) = sys.process(target) {
+            let cwd = proc.cwd().map(|p| p.to_string_lossy().into_owned());
+            let argv: Vec<String> = proc.cmd().iter().map(|a| a.to_string_lossy().into_owned()).collect();
+            let script = absolute_script_path(cwd.as_deref(), &argv);
+            return (cwd, script);
+        }
+        (None, None)
+    }
+}
+
 pub fn control_process(pid: u32, create_time: f64, action: &str, priority: Option<&str>) -> Result<Value, ProcessError> {
     if pid <= 1 || pid == std::process::id() {
         return Err(ProcessError::new("protected", pid, ""));

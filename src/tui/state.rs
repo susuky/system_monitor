@@ -231,7 +231,6 @@ pub struct TuiApp {
     pub last_click_modal: Option<(usize, std::time::Instant)>,
     pub should_quit: bool,
     pub hits: HitRegions,
-    pub last_click_proc: Option<usize>,
 }
 
 impl TuiApp {
@@ -276,7 +275,6 @@ impl TuiApp {
             last_click_modal: None,
             should_quit: false,
             hits: HitRegions::default(),
-            last_click_proc: None,
         }
     }
 
@@ -650,8 +648,7 @@ impl TuiApp {
             .unwrap_or(&name)
             .to_string();
         let create_time = proc["create_time"].as_f64();
-        let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).ok().map(|p| p.display().to_string());
-        let script: Option<String> = None;
+        let (cwd, script) = crate::processes::process_location(pid);
         let title = if let Some(dev) = gpu_dev {
             format!("GPU {dev}  ·  PID {pid}")
         } else {

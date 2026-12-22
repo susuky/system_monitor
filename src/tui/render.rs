@@ -1148,7 +1148,15 @@ fn draw_overview_gpu(f: &mut Frame, app: &mut TuiApp, area: Rect, zh: bool) {
         }
         if devs.len() == 1 {
             lines.push(Line::from(Span::styled("─".repeat(w), Style::default().fg(DIVIDER))));
-            let procs = g["processes"].as_array().cloned().unwrap_or_default();
+            let mut procs = g["processes"].as_array().cloned().unwrap_or_default();
+            procs.sort_by(|a, b| {
+                let ga = a["gpu_utilization"].as_f64().unwrap_or(-1.0);
+                let gb = b["gpu_utilization"].as_f64().unwrap_or(-1.0);
+                gb.partial_cmp(&ga)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| b["memory"].as_u64().unwrap_or(0).cmp(&a["memory"].as_u64().unwrap_or(0)))
+                    .then_with(|| a["pid"].as_u64().unwrap_or(0).cmp(&b["pid"].as_u64().unwrap_or(0)))
+            });
             if procs.is_empty() {
                 lines.push(Line::from(Span::styled(
                     t(zh, "未取得 GPU 程序", "No GPU processes reported"),
@@ -2010,9 +2018,13 @@ fn draw_gpu_page(f: &mut Frame, app: &mut TuiApp, area: Rect) {
     .style(Style::default().bg(SURFACE).fg(MUTED).add_modifier(Modifier::BOLD));
 
     let sel = app.gpu_proc_selected.min(gp_rows.len().saturating_sub(1));
+    let visible_rows = chunks[1].height.saturating_sub(1) as usize;
+    let offset = if sel >= visible_rows && visible_rows > 0 { sel + 1 - visible_rows } else { 0 };
     let rows: Vec<Row> = gp_rows
         .iter()
         .enumerate()
+        .skip(offset)
+        .take(visible_rows.max(1))
         .map(|(i, (dev, p))| {
             let bg = if i == sel {
                 CURSOR_BG
@@ -2034,7 +2046,7 @@ fn draw_gpu_page(f: &mut Frame, app: &mut TuiApp, area: Rect) {
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| p["name"].as_str().unwrap_or("—")),
             );
-            let ry = chunks[1].y + 1 + i as u16;
+            let ry = chunks[1].y + 1 + (i - offset) as u16;
             if ry < chunks[1].y + chunks[1].height {
                 app.hits
                     .gpu_proc_rows
