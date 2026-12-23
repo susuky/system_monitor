@@ -752,7 +752,7 @@ fn handle_modal_scroll(app: &mut TuiApp, delta: isize) {
     match app.modal {
         Modal::Command(ref mut cm) => {
             if delta > 0 {
-                cm.scroll = cm.scroll.saturating_add(delta as u16);
+                cm.scroll = cm.scroll.saturating_add(delta as u16).min(cm.max_scroll);
             } else {
                 cm.scroll = cm.scroll.saturating_sub((-delta) as u16);
             }
@@ -1117,7 +1117,7 @@ fn handle_modal_key(app: &mut TuiApp, key: KeyEvent) {
             }
             KeyCode::Down => {
                 if let Modal::Command(ref mut cm) = app.modal {
-                    cm.scroll = cm.scroll.saturating_add(1);
+                    cm.scroll = cm.scroll.saturating_add(1).min(cm.max_scroll);
                 }
             }
             KeyCode::PageUp => {
@@ -1127,7 +1127,17 @@ fn handle_modal_key(app: &mut TuiApp, key: KeyEvent) {
             }
             KeyCode::PageDown => {
                 if let Modal::Command(ref mut cm) = app.modal {
-                    cm.scroll = cm.scroll.saturating_add(8);
+                    cm.scroll = cm.scroll.saturating_add(8).min(cm.max_scroll);
+                }
+            }
+            KeyCode::Home => {
+                if let Modal::Command(ref mut cm) = app.modal {
+                    cm.scroll = 0;
+                }
+            }
+            KeyCode::End => {
+                if let Modal::Command(ref mut cm) = app.modal {
+                    cm.scroll = cm.max_scroll;
                 }
             }
             KeyCode::Enter => app.modal = Modal::None,
@@ -1165,6 +1175,28 @@ fn handle_modal_key(app: &mut TuiApp, key: KeyEvent) {
                     dm.selected = dm.selected.saturating_sub(1);
                 }
             }
+            KeyCode::PageDown => {
+                if let Modal::DiskUsage(ref mut dm) = app.modal {
+                    if !dm.entries.is_empty() {
+                        dm.selected = (dm.selected + 10).min(dm.entries.len() - 1);
+                    }
+                }
+            }
+            KeyCode::PageUp => {
+                if let Modal::DiskUsage(ref mut dm) = app.modal {
+                    dm.selected = dm.selected.saturating_sub(10);
+                }
+            }
+            KeyCode::Home => {
+                if let Modal::DiskUsage(ref mut dm) = app.modal {
+                    dm.selected = 0;
+                }
+            }
+            KeyCode::End => {
+                if let Modal::DiskUsage(ref mut dm) = app.modal {
+                    dm.selected = dm.entries.len().saturating_sub(1);
+                }
+            }
             KeyCode::Enter => {
                 if let Some(entry) = d.entries.get(d.selected) {
                     if entry.directory {
@@ -1186,7 +1218,7 @@ fn handle_modal_key(app: &mut TuiApp, key: KeyEvent) {
                     }
                 }
             }
-            KeyCode::Char('r') => {
+            KeyCode::Char('r') | KeyCode::Char('R') => {
                 app.disk_modal_rescan();
             }
             _ => {}

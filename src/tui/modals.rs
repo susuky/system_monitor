@@ -220,6 +220,60 @@ pub fn normalize_cmd_selection(
     }
 }
 
+fn wrap_labeled_lines(
+    label: &str,
+    value: &str,
+    width: usize,
+    label_style: Style,
+    value_style: Style,
+) -> Vec<Line<'static>> {
+    let label_chars = label.chars().count();
+    let wrapped = wrap_command_lines(&format!("{label}{value}"), width);
+    let mut seen = 0usize;
+    wrapped
+        .into_iter()
+        .map(|wline| {
+            let len = wline.chars().count();
+            let start = seen;
+            seen += len;
+            if start >= label_chars {
+                Line::from(Span::styled(wline, value_style))
+            } else if start + len <= label_chars {
+                Line::from(Span::styled(wline, label_style))
+            } else {
+                let split = label_chars - start;
+                let chars: Vec<char> = wline.chars().collect();
+                Line::from(vec![
+                    Span::styled(chars[..split].iter().collect::<String>(), label_style),
+                    Span::styled(chars[split..].iter().collect::<String>(), value_style),
+                ])
+            }
+        })
+        .collect()
+}
+
+fn render_vertical_scrollbar(f: &mut Frame, area: Rect, total: usize, visible: usize, offset: usize) {
+    if area.width == 0 || area.height == 0 || total <= visible || visible == 0 {
+        return;
+    }
+    let h = area.height as usize;
+    let thumb_h = ((visible * h + total - 1) / total).max(1).min(h);
+    let max_off = total.saturating_sub(visible);
+    let max_top = h.saturating_sub(thumb_h);
+    let top = if max_off == 0 { 0 } else { (offset.min(max_off) * max_top + max_off / 2) / max_off };
+    let buf = f.buffer_mut();
+    for dy in 0..h {
+        let cell = &mut buf[(area.x, area.y + dy as u16)];
+        if dy >= top && dy < top + thumb_h {
+            cell.set_symbol("█");
+            cell.set_style(Style::default().fg(CYAN).bg(BG));
+        } else {
+            cell.set_symbol("│");
+            cell.set_style(Style::default().fg(DIVIDER).bg(BG));
+        }
+    }
+}
+
 fn pad_inner(r: Rect) -> Rect {
     if r.width > 2 {
         Rect::new(r.x + 1, r.y, r.width - 2, r.height)
@@ -234,7 +288,7 @@ pub fn draw_modal(f: &mut Frame, app: &mut TuiApp, area: Rect) {
     match modal {
         Modal::None => {}
         Modal::Command(ref cmd) => {
-            let popup = fixed_dialog_rect(area, 96, 18);
+            let popup = fixed_dialog_rect(area, 96, 22);
             f.render_widget(Clear, popup);
             let blk = modal_block(cmd.title.clone());
             let inner = pad_inner(blk.inner(popup));
@@ -243,101 +297,122 @@ pub fn draw_modal(f: &mut Frame, app: &mut TuiApp, area: Rect) {
             let chunks = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([
-                    Constraint::Min(3),
+                    Constraint::Length(1),
+                    Constraint::Min(2),
                     Constraint::Length(if has_status { 1 } else { 0 }),
                     Constraint::Length(1),
                 ])
                 .split(inner);
+            let header_area = chunks[0];
+            let body_area = chunks[1];
+            let vis_rows = body_area.height as usize;
 
-            let wrap_w = (chunks[0].width as usize).max(12);
-            let wrapped = wrap_command_lines(&cmd.command, wrap_w);
-            let norm_sel = normalize_cmd_selection(cmd.sel_anchor, cmd.sel_end);
-
-            let mut lines: Vec<Line> = Vec::new();
-            lines.push(Line::from(Span::styled(
-                t(zh, "完整指令", "Full command"),
-                Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
-            )));
-
-            let cmd_start_y = chunks[0].y + 1;
-            let visible_cmd_rows = chunks[0].height.saturating_sub(1);
-            let text_area = Rect::new(chunks[0].x, cmd_start_y, chunks[0].width, visible_cmd_rows);
-
-            for (li, wline) in wrapped.iter().enumerate() {
-                if let Some(((sl, sc), (el, ec))) = norm_sel {
-                    if li >= sl && li <= el {
-                        let chars: Vec<char> = wline.chars().collect();
-                        let len = chars.len();
-                        let a = if li == sl { sc.min(len) } else { 0 };
-                        let b = if li == el { ec.min(len) } else { len };
-                        let mut spans = Vec::new();
-                        if a > 0 {
-                            spans.push(Span::styled(
-                                chars[..a].iter().collect::<String>(),
-                                Style::default().fg(TEXT),
-                            ));
+            let build = |wrap_w: usize| -> (Vec<String>, Vec<Line<'static>>) {
+                let w = wrap_w.max(12);
+                let wrapped = wrap_command_lines(&cmd.command, w);
+                let norm_sel = normalize_cmd_selection(cmd.sel_anchor, cmd.sel_end);
+                let mut lines: Vec<Line<'static>> = Vec::new();
+                for (li, wline) in wrapped.iter().enumerate() {
+                    if let Some(((sl, sc), (el, ec))) = norm_sel {
+                        if li >= sl && li <= el {
+                            let chars: Vec<char> = wline.chars().collect();
+                            let len = chars.len();
+                            let a = if li == sl { sc.min(len) } else { 0 };
+                            let b = if li == el { ec.min(len) } else { len };
+                            let mut spans = Vec::new();
+                            if a > 0 {
+                                spans.push(Span::styled(chars[..a].iter().collect::<String>(), Style::default().fg(TEXT)));
+                            }
+                            if b > a {
+                                spans.push(Span::styled(chars[a..b].iter().collect::<String>(), Style::default().bg(CYAN).fg(BG)));
+                            }
+                            if b < len {
+                                spans.push(Span::styled(chars[b..].iter().collect::<String>(), Style::default().fg(TEXT)));
+                            }
+                            lines.push(Line::from(spans));
+                            continue;
                         }
-                        if b > a {
-                            spans.push(Span::styled(
-                                chars[a..b].iter().collect::<String>(),
-                                Style::default().bg(CYAN).fg(BG),
-                            ));
-                        }
-                        if b < len {
-                            spans.push(Span::styled(
-                                chars[b..].iter().collect::<String>(),
-                                Style::default().fg(TEXT),
-                            ));
-                        }
-                        lines.push(Line::from(spans));
-                        continue;
                     }
+                    lines.push(Line::from(Span::styled(wline.clone(), Style::default().fg(TEXT))));
                 }
-                lines.push(Line::from(Span::styled(
-                    wline.clone(),
-                    Style::default().fg(TEXT),
-                )));
-            }
-            if let Some(ref cwd) = cmd.cwd {
-                lines.push(Line::from(""));
-                lines.push(Line::from(vec![
-                    Span::styled(t(zh, "工作目錄：", "CWD: "), Style::default().fg(MUTED)),
-                    Span::styled(cwd.clone(), Style::default().fg(TEXT)),
-                ]));
-            }
-            if let Some(ref script) = cmd.script {
-                lines.push(Line::from(vec![
-                    Span::styled(t(zh, "腳本：", "Script: "), Style::default().fg(MUTED)),
-                    Span::styled(script.clone(), Style::default().fg(MINT)),
-                ]));
-            }
+                if let Some(ref cwd) = cmd.cwd {
+                    lines.push(Line::from(""));
+                    lines.extend(wrap_labeled_lines(
+                        t(zh, "工作目錄：", "CWD: "),
+                        cwd,
+                        w,
+                        Style::default().fg(MUTED),
+                        Style::default().fg(TEXT),
+                    ));
+                }
+                if let Some(ref script) = cmd.script {
+                    lines.extend(wrap_labeled_lines(
+                        t(zh, "腳本：", "Script: "),
+                        script,
+                        w,
+                        Style::default().fg(MUTED),
+                        Style::default().fg(MINT),
+                    ));
+                }
+                (wrapped, lines)
+            };
 
-            let max_scroll = lines.len().saturating_sub(chunks[0].height as usize) as u16;
+            let (mut wrapped, mut lines) = build((body_area.width as usize).max(12));
+            let needs_sb = lines.len() > vis_rows && body_area.width > 12;
+            let content_w = if needs_sb { (body_area.width as usize).saturating_sub(2).max(12) } else { body_area.width as usize };
+            if needs_sb {
+                let rebuilt = build(content_w);
+                wrapped = rebuilt.0;
+                lines = rebuilt.1;
+            }
+            let total_lines = lines.len();
+            let max_scroll = total_lines.saturating_sub(vis_rows) as u16;
             let eff_scroll = cmd.scroll.min(max_scroll);
+            let text_area = Rect::new(body_area.x, body_area.y, content_w as u16, body_area.height);
+
             if let Modal::Command(ref mut cm) = app.modal {
                 cm.wrapped_lines = wrapped;
                 cm.text_area = text_area;
                 cm.scroll = eff_scroll;
+                cm.max_scroll = max_scroll;
             }
 
             f.render_widget(
-                Paragraph::new(lines).scroll((eff_scroll, 0)),
-                chunks[0],
+                Paragraph::new(Line::from(Span::styled(
+                    t(zh, "完整指令", "Full command"),
+                    Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+                ))),
+                header_area,
             );
+            if max_scroll > 0 && header_area.width > 20 {
+                let first = (eff_scroll as usize + 1).min(total_lines);
+                let last = (eff_scroll as usize + vis_rows).min(total_lines);
+                let ind = format!("{first}-{last} / {total_lines}");
+                let iw = ind.len() as u16;
+                if iw + 14 < header_area.width {
+                    let ir = Rect::new(header_area.x + header_area.width - iw, header_area.y, iw, 1);
+                    f.render_widget(Paragraph::new(Span::styled(ind, Style::default().fg(MUTED))), ir);
+                }
+            }
+            f.render_widget(Paragraph::new(lines).scroll((eff_scroll, 0)), text_area);
+            if needs_sb {
+                let sb = Rect::new(body_area.x + body_area.width.saturating_sub(1), body_area.y, 1, body_area.height);
+                render_vertical_scrollbar(f, sb, total_lines, vis_rows, eff_scroll as usize);
+            }
             if has_status {
-                f.render_widget(
-                    Paragraph::new(cmd.status.clone()).style(Style::default().fg(MINT)),
-                    chunks[1],
-                );
+                f.render_widget(Paragraph::new(cmd.status.clone()).style(Style::default().fg(MINT)), chunks[2]);
             }
             let mut footer_items = vec![
                 ("Esc", t(zh, "返回", "Back"), "close"),
                 ("Ctrl+C", t(zh, "複製", "Copy"), "cmd_copy"),
             ];
+            if max_scroll > 0 {
+                footer_items.push(("↑↓", t(zh, "捲動", "Scroll"), "noop"));
+            }
             if cmd.kill_pid.is_some() {
                 footer_items.push(("K", t(zh, "強制結束", "Kill"), "cmd_kill"));
             }
-            render_modal_footer(f, app, chunks[2], &footer_items);
+            render_modal_footer(f, app, chunks[3], &footer_items);
         }
         Modal::KillConfirm {
             pid,
@@ -628,8 +703,7 @@ pub fn draw_modal(f: &mut Frame, app: &mut TuiApp, area: Rect) {
                 .and_then(|s| s["disks"].as_array())
                 .and_then(|arr| {
                     let root_s = d.root.to_string_lossy();
-                    arr.iter()
-                        .find(|x| x["mountpoint"].as_str() == Some(root_s.as_ref()))
+                    arr.iter().find(|x| x["mount"].as_str().or_else(|| x["mountpoint"].as_str()) == Some(root_s.as_ref()))
                 })
                 .map(|disk| {
                     Line::from(vec![
@@ -674,9 +748,8 @@ pub fn draw_modal(f: &mut Frame, app: &mut TuiApp, area: Rect) {
                 .and_then(|s| s["disks"].as_array())
                 .and_then(|arr| {
                     let root_s = d.root.to_string_lossy();
-                    arr.iter()
-                        .find(|x| x["mountpoint"].as_str() == Some(root_s.as_ref()))
-                        .and_then(|x| x["total"].as_u64())
+                    arr.iter().find(|x| x["mount"].as_str().or_else(|| x["mountpoint"].as_str()) == Some(root_s.as_ref()))
+                        .and_then(|x| x["total"].as_u64().or_else(|| x["total"].as_f64().map(|v| v as u64)))
                 })
                 .unwrap_or(0);
 
@@ -765,7 +838,7 @@ pub fn draw_modal(f: &mut Frame, app: &mut TuiApp, area: Rect) {
                 .header(
                     Row::new(vec![
                         t(zh, "名稱", "Name"),
-                        t(zh, "佔用空間", "Allocated"),
+                        if cfg!(windows) { t(zh, "檔案大小", "File size") } else { t(zh, "佔用空間", "Allocated") },
                         t(zh, "磁碟容量%", "Volume %"),
                     ])
                     .style(
@@ -775,7 +848,13 @@ pub fn draw_modal(f: &mut Frame, app: &mut TuiApp, area: Rect) {
                             .add_modifier(Modifier::BOLD),
                     ),
                 );
-                f.render_widget(tbl, chunks[1]);
+                let has_sb = d.entries.len() > max_vis && chunks[1].width > 30;
+                let tbl_area = if has_sb { Rect::new(chunks[1].x, chunks[1].y, chunks[1].width.saturating_sub(1), chunks[1].height) } else { chunks[1] };
+                f.render_widget(tbl, tbl_area);
+                if has_sb {
+                    let sb_area = Rect::new(chunks[1].x + chunks[1].width.saturating_sub(1), chunks[1].y + 1, 1, chunks[1].height.saturating_sub(1));
+                    render_vertical_scrollbar(f, sb_area, d.entries.len(), max_vis, scroll);
+                }
             }
 
             let err_sum: usize = d.entries.iter().map(|e| e.errors).sum();
@@ -1473,7 +1552,13 @@ pub fn draw_modal(f: &mut Frame, app: &mut TuiApp, area: Rect) {
                             .add_modifier(Modifier::BOLD),
                     ),
                 );
-                f.render_widget(tbl, chunks[1]);
+                let has_sb = a.events.len() > max_vis && chunks[1].width > 30;
+                let tbl_area = if has_sb { Rect::new(chunks[1].x, chunks[1].y, chunks[1].width.saturating_sub(1), chunks[1].height) } else { chunks[1] };
+                f.render_widget(tbl, tbl_area);
+                if has_sb {
+                    let sb_area = Rect::new(chunks[1].x + chunks[1].width.saturating_sub(1), chunks[1].y + 1, 1, chunks[1].height.saturating_sub(1));
+                    render_vertical_scrollbar(f, sb_area, a.events.len(), max_vis, scroll);
+                }
             }
 
             let detail_txt = a

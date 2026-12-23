@@ -253,7 +253,7 @@ impl AlertEngine {
                     continue;
                 }
                 if let (Some(mp), Some(pct)) = (
-                    disk.get("mountpoint").and_then(|v| v.as_str()),
+                    disk.get("mount").or_else(|| disk.get("mountpoint")).and_then(|v| v.as_str()),
                     num(disk.get("percent")),
                 ) {
                     if pct >= limit {

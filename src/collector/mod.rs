@@ -18,6 +18,10 @@ use serde_json::{json, Value};
 use crate::gpu_demo;
 use linux_network::LinuxProcessNetwork;
 #[cfg(windows)]
+pub mod windows_counters;
+#[cfg(windows)]
+use windows_counters::WindowsCounters;
+#[cfg(windows)]
 use windows_network::WindowsProcessNetwork;
 use nvml::NvmlClient;
 
@@ -300,6 +304,8 @@ pub struct Collector {
     win_net_time: Option<Instant>,
     #[cfg(windows)]
     win_process_network: WindowsProcessNetwork,
+    #[cfg(windows)]
+    win_counters: WindowsCounters,
 }
 
 impl Collector {
@@ -473,6 +479,8 @@ impl Collector {
             win_net_time: Some(Instant::now()),
             #[cfg(windows)]
             win_process_network: WindowsProcessNetwork::new(),
+            #[cfg(windows)]
+            win_counters: WindowsCounters::new(),
         }
     }
 
@@ -721,9 +729,9 @@ impl Collector {
             "physical": self.physical_cores,
             "frequency_mhz": freq,
             "load": Value::Null,
-            "temperature": Value::Null,
-            "power_watts": Value::Null,
-            "power_status": "",
+            "temperature": windows_counters::hwinfo_cpu_temperature(),
+            "power_watts": self.win_counters.last().cpu_power_watts,
+            "power_status": if self.win_counters.last().cpu_power_watts.is_some() { "" } else { "Windows 未提供 CPU 功耗感測器" },
         })
     }
 
@@ -793,8 +801,8 @@ impl Collector {
                 "used": swap_used,
                 "free": swap_free,
                 "percent": swap_percent,
-                "in_rate": Value::Null,
-                "out_rate": Value::Null,
+                "in_rate": self.win_counters.last().page_in_bps,
+                "out_rate": self.win_counters.last().page_out_bps,
             },
         })
     }
@@ -1251,6 +1259,12 @@ impl Collector {
         rows
     }
 
+    #[cfg(windows)]
+    fn sample_disk_io(&mut self) -> Vec<Value> {
+        self.win_counters.last().disk_io.clone()
+    }
+
+    #[cfg(not(windows))]
     fn sample_disk_io(&mut self) -> Vec<Value> {
         let now = Instant::now();
         let dt = self.disk_time.map(|t| now.duration_since(t).as_secs_f64()).unwrap_or(0.0);
@@ -1501,6 +1515,11 @@ impl Collector {
                     let host_mem = pinfo.and_then(|v| v.get("memory")).and_then(|v| v.as_u64());
                     let mem_pct = pinfo.and_then(|v| v.get("memory_percent")).and_then(|v| v.as_f64());
                     let create_time = pinfo.and_then(|v| v.get("create_time")).and_then(|v| v.as_f64());
+                    #[cfg(windows)]
+                    let vram = vram.or_else(|| {
+                        let bus = nvml.pci_bus_id(handle);
+                        self.win_counters.process_vram(bus.as_deref(), pid)
+                    });
                     let sm_util = util_map.get(&pid).map(|&(_, sm)| sm as f64);
                     gpu_procs.push(json!({
                         "pid": pid, "name": pname, "user": puser,
@@ -1561,6 +1580,8 @@ impl Collector {
 
     pub fn sample(&mut self) -> Value {
         let now = now_unix();
+        #[cfg(windows)]
+        self.win_counters.sample();
         let cpu = self.sample_cpu();
         let memory = self.sample_memory();
         let mut processes = self.sample_processes();

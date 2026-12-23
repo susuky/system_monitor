@@ -166,6 +166,34 @@ impl NvmlClient {
         None
     }
 
+    pub fn pci_bus_id(&self, handle: NvmlDevice) -> Option<String> {
+        #[repr(C)]
+        struct PciInfo {
+            bus_id_legacy: [c_char; 16],
+            domain: c_uint,
+            bus: c_uint,
+            device: c_uint,
+            pci_device_id: c_uint,
+            pci_sub_system_id: c_uint,
+            bus_id: [c_char; 32],
+        }
+        unsafe {
+            let f: Symbol<unsafe extern "C" fn(NvmlDevice, *mut PciInfo) -> NvmlReturn> =
+                self.lib.get(b"nvmlDeviceGetPciInfo_v3\0")
+                    .or_else(|_| self.lib.get(b"nvmlDeviceGetPciInfo_v2\0"))
+                    .or_else(|_| self.lib.get(b"nvmlDeviceGetPciInfo\0"))
+                    .ok()?;
+            let mut info = std::mem::zeroed::<PciInfo>();
+            if f(handle, &mut info) == NVML_SUCCESS {
+                let s = CStr::from_ptr(info.bus_id.as_ptr()).to_string_lossy().into_owned();
+                if !s.is_empty() { return Some(s); }
+                let leg = CStr::from_ptr(info.bus_id_legacy.as_ptr()).to_string_lossy().into_owned();
+                if !leg.is_empty() { return Some(leg); }
+            }
+        }
+        None
+    }
+
     pub fn device_uuid(&self, handle: NvmlDevice) -> Option<String> {
         unsafe {
             let f: Symbol<unsafe extern "C" fn(NvmlDevice, *mut c_char, c_uint) -> NvmlReturn> =
