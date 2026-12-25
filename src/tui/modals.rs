@@ -220,13 +220,13 @@ pub fn normalize_cmd_selection(
     }
 }
 
-fn wrap_labeled_lines(
+fn wrap_labeled_rows(
     label: &str,
     value: &str,
     width: usize,
     label_style: Style,
     value_style: Style,
-) -> Vec<Line<'static>> {
+) -> Vec<(String, Vec<Style>)> {
     let label_chars = label.chars().count();
     let wrapped = wrap_command_lines(&format!("{label}{value}"), width);
     let mut seen = 0usize;
@@ -236,20 +236,58 @@ fn wrap_labeled_lines(
             let len = wline.chars().count();
             let start = seen;
             seen += len;
-            if start >= label_chars {
-                Line::from(Span::styled(wline, value_style))
-            } else if start + len <= label_chars {
-                Line::from(Span::styled(wline, label_style))
-            } else {
-                let split = label_chars - start;
-                let chars: Vec<char> = wline.chars().collect();
-                Line::from(vec![
-                    Span::styled(chars[..split].iter().collect::<String>(), label_style),
-                    Span::styled(chars[split..].iter().collect::<String>(), value_style),
-                ])
-            }
+            let styles = (0..len)
+                .map(|i| if start + i < label_chars { label_style } else { value_style })
+                .collect();
+            (wline, styles)
         })
         .collect()
+}
+
+fn render_selectable_line(
+    text: &str,
+    base_styles: &[Style],
+    li: usize,
+    norm_sel: Option<((usize, usize), (usize, usize))>,
+) -> Line<'static> {
+    let chars: Vec<char> = text.chars().collect();
+    let len = chars.len();
+    if len == 0 {
+        return Line::from("");
+    }
+    let sel_range = norm_sel.and_then(|((sl, sc), (el, ec))| {
+        if li >= sl && li <= el {
+            let a = if li == sl { sc.min(len) } else { 0 };
+            let b = if li == el { ec.min(len) } else { len };
+            if b > a { Some((a, b)) } else { None }
+        } else {
+            None
+        }
+    });
+    let sel_style = Style::default().bg(CYAN).fg(BG);
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut cur_text = String::new();
+    let mut cur_style: Option<Style> = None;
+    for (ci, ch) in chars.into_iter().enumerate() {
+        let st = if sel_range.map(|(a, b)| ci >= a && ci < b).unwrap_or(false) {
+            sel_style
+        } else {
+            base_styles.get(ci).copied().unwrap_or_else(|| Style::default().fg(TEXT))
+        };
+        if cur_style == Some(st) {
+            cur_text.push(ch);
+        } else {
+            if let Some(prev) = cur_style {
+                spans.push(Span::styled(std::mem::take(&mut cur_text), prev));
+            }
+            cur_text.push(ch);
+            cur_style = Some(st);
+        }
+    }
+    if let Some(prev) = cur_style {
+        spans.push(Span::styled(cur_text, prev));
+    }
+    Line::from(spans)
 }
 
 fn render_vertical_scrollbar(f: &mut Frame, area: Rect, total: usize, visible: usize, offset: usize) {
@@ -307,63 +345,62 @@ pub fn draw_modal(f: &mut Frame, app: &mut TuiApp, area: Rect) {
             let body_area = chunks[1];
             let vis_rows = body_area.height as usize;
 
-            let build = |wrap_w: usize| -> (Vec<String>, Vec<Line<'static>>) {
+            let build = |wrap_w: usize| -> (Vec<String>, Vec<bool>, Vec<Line<'static>>) {
                 let w = wrap_w.max(12);
-                let wrapped = wrap_command_lines(&cmd.command, w);
                 let norm_sel = normalize_cmd_selection(cmd.sel_anchor, cmd.sel_end);
-                let mut lines: Vec<Line<'static>> = Vec::new();
-                for (li, wline) in wrapped.iter().enumerate() {
-                    if let Some(((sl, sc), (el, ec))) = norm_sel {
-                        if li >= sl && li <= el {
-                            let chars: Vec<char> = wline.chars().collect();
-                            let len = chars.len();
-                            let a = if li == sl { sc.min(len) } else { 0 };
-                            let b = if li == el { ec.min(len) } else { len };
-                            let mut spans = Vec::new();
-                            if a > 0 {
-                                spans.push(Span::styled(chars[..a].iter().collect::<String>(), Style::default().fg(TEXT)));
-                            }
-                            if b > a {
-                                spans.push(Span::styled(chars[a..b].iter().collect::<String>(), Style::default().bg(CYAN).fg(BG)));
-                            }
-                            if b < len {
-                                spans.push(Span::styled(chars[b..].iter().collect::<String>(), Style::default().fg(TEXT)));
-                            }
-                            lines.push(Line::from(spans));
-                            continue;
-                        }
-                    }
-                    lines.push(Line::from(Span::styled(wline.clone(), Style::default().fg(TEXT))));
+                let mut rows: Vec<(String, Vec<Style>, bool)> = Vec::new();
+                let cmd_wrapped = wrap_command_lines(&cmd.command, w);
+                let cmd_len = cmd_wrapped.len();
+                for (idx, wline) in cmd_wrapped.into_iter().enumerate() {
+                    let styles = vec![Style::default().fg(TEXT); wline.chars().count()];
+                    rows.push((wline, styles, idx + 1 == cmd_len));
                 }
                 if let Some(ref cwd) = cmd.cwd {
-                    lines.push(Line::from(""));
-                    lines.extend(wrap_labeled_lines(
+                    rows.push((String::new(), Vec::new(), true));
+                    let cwd_rows = wrap_labeled_rows(
                         t(zh, "工作目錄：", "CWD: "),
                         cwd,
                         w,
                         Style::default().fg(MUTED),
                         Style::default().fg(TEXT),
-                    ));
+                    );
+                    let cwd_len = cwd_rows.len();
+                    for (idx, (wline, styles)) in cwd_rows.into_iter().enumerate() {
+                        rows.push((wline, styles, idx + 1 == cwd_len));
+                    }
                 }
                 if let Some(ref script) = cmd.script {
-                    lines.extend(wrap_labeled_lines(
+                    let scr_rows = wrap_labeled_rows(
                         t(zh, "腳本：", "Script: "),
                         script,
                         w,
                         Style::default().fg(MUTED),
                         Style::default().fg(MINT),
-                    ));
+                    );
+                    let scr_len = scr_rows.len();
+                    for (idx, (wline, styles)) in scr_rows.into_iter().enumerate() {
+                        rows.push((wline, styles, idx + 1 == scr_len));
+                    }
                 }
-                (wrapped, lines)
+                let mut wrapped = Vec::with_capacity(rows.len());
+                let mut breaks = Vec::with_capacity(rows.len());
+                let mut lines = Vec::with_capacity(rows.len());
+                for (li, (wline, styles, brk)) in rows.into_iter().enumerate() {
+                    lines.push(render_selectable_line(&wline, &styles, li, norm_sel));
+                    wrapped.push(wline);
+                    breaks.push(brk);
+                }
+                (wrapped, breaks, lines)
             };
 
-            let (mut wrapped, mut lines) = build((body_area.width as usize).max(12));
+            let (mut wrapped, mut breaks, mut lines) = build((body_area.width as usize).max(12));
             let needs_sb = lines.len() > vis_rows && body_area.width > 12;
             let content_w = if needs_sb { (body_area.width as usize).saturating_sub(2).max(12) } else { body_area.width as usize };
             if needs_sb {
                 let rebuilt = build(content_w);
                 wrapped = rebuilt.0;
-                lines = rebuilt.1;
+                breaks = rebuilt.1;
+                lines = rebuilt.2;
             }
             let total_lines = lines.len();
             let max_scroll = total_lines.saturating_sub(vis_rows) as u16;
@@ -372,6 +409,7 @@ pub fn draw_modal(f: &mut Frame, app: &mut TuiApp, area: Rect) {
 
             if let Modal::Command(ref mut cm) = app.modal {
                 cm.wrapped_lines = wrapped;
+                cm.wrapped_breaks = breaks;
                 cm.text_area = text_area;
                 cm.scroll = eff_scroll;
                 cm.max_scroll = max_scroll;

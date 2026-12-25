@@ -164,6 +164,7 @@ pub struct CommandModalState {
     pub sel_end: Option<(usize, usize)>,
     pub selecting: bool,
     pub wrapped_lines: Vec<String>,
+    pub wrapped_breaks: Vec<bool>,
     pub text_area: Rect,
 }
 
@@ -670,6 +671,7 @@ impl TuiApp {
             sel_end: None,
             selecting: false,
             wrapped_lines: Vec::new(),
+            wrapped_breaks: Vec::new(),
             text_area: Rect::default(),
         });
     }

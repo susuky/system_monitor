@@ -1637,7 +1637,7 @@ fn map_cmd_mouse(
     let mut acc_w = 0usize;
     let mut char_col = 0usize;
     for ch in line.chars() {
-        let cw = if ch.is_ascii() { 1 } else { 2 };
+        let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
         if acc_w + cw > rel_x {
             break;
         }
@@ -1661,6 +1661,9 @@ fn extract_selected_command_text(cm: &crate::tui::state::CommandModalState) -> O
         let b = if li == end_l { ec.min(len) } else { len };
         if b > a {
             out.extend(&chars[a..b]);
+        }
+        if li < end_l && cm.wrapped_breaks.get(li).copied().unwrap_or(false) {
+            out.push('\n');
         }
     }
     if out.is_empty() {
@@ -1712,7 +1715,7 @@ fn is_on_cmd_text(
     let line = &cm.wrapped_lines[line_idx];
     let line_w: usize = line
         .chars()
-        .map(|c| if c.is_ascii() { 1 } else { 2 })
+        .map(|c| unicode_width::UnicodeWidthChar::width(c).unwrap_or(0))
         .sum();
     let rel_x = (col - cm.text_area.x) as usize;
     rel_x < line_w
@@ -2041,5 +2044,56 @@ mod tui_edit_tests {
             }
             other => panic!("expected Modal::Command on GPU click, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_command_modal_cwd_and_script_selectable() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        use serde_json::json;
+
+        let mut settings = Settings::default();
+        settings.language = "zh-TW".to_string();
+        let ctrl = MonitorController::new(Some(settings.clone()), 0).unwrap();
+        let mut app = state::TuiApp::new(ctrl, settings);
+        app.open_command_modal(
+            &json!({
+                "pid": 45128,
+                "name": "python.exe",
+                "command": "python.exe",
+                "cwd": r"D:\projects\tobi-benchpress\",
+                "script": r"D:\projects\tobi-benchpress\tools\transcribe_ja_gpu.py",
+                "create_time": 1.0
+            }),
+            None,
+            true,
+        );
+        if let Modal::Command(ref mut cm) = app.modal {
+            cm.cwd = Some(r"D:\projects\tobi-benchpress\".to_string());
+            cm.script = Some(r"D:\projects\tobi-benchpress\tools\transcribe_ja_gpu.py".to_string());
+        }
+        let backend = TestBackend::new(120, 32);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| modals::draw_modal(f, &mut app, f.area())).unwrap();
+
+        let Modal::Command(ref mut cm) = app.modal else { panic!("expected command modal"); };
+        let cwd_idx = cm.wrapped_lines.iter().position(|l| l.starts_with("工作目錄：")).expect("cwd line present");
+        let scr_idx = cm.wrapped_lines.iter().position(|l| l.starts_with("腳本：")).expect("script line present");
+        let cwd_row = cm.text_area.y + cwd_idx as u16;
+        let scr_row = cm.text_area.y + scr_idx as u16;
+        // "工作目錄：" is 5 CJK chars = 10 display columns
+        let path_start_col = cm.text_area.x + 10;
+        let path_end_col = cm.text_area.x + 40;
+        assert!(is_on_cmd_text(cm, path_start_col, cwd_row));
+        assert!(is_on_cmd_text(cm, cm.text_area.x + 6, scr_row));
+
+        let a = map_cmd_mouse(cm, path_start_col, cwd_row).unwrap();
+        let b = map_cmd_mouse(cm, path_end_col, cwd_row).unwrap();
+        cm.sel_anchor = Some(a);
+        cm.sel_end = Some(b);
+        assert_eq!(
+            extract_selected_command_text(cm).as_deref(),
+            Some(r"D:\projects\tobi-benchpress\")
+        );
     }
 }
