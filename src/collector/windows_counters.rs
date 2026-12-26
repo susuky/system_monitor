@@ -378,8 +378,8 @@ struct FileTime {
     high_date_time: u32,
 }
 
-const HKEY_CURRENT_USER: *mut c_void = 0x8000_0001usize as *mut c_void;
-const HKEY_LOCAL_MACHINE: *mut c_void = 0x8000_0002usize as *mut c_void;
+const HKEY_CURRENT_USER: *mut c_void = (0x8000_0001u32 as i32 as isize) as *mut c_void;
+const HKEY_LOCAL_MACHINE: *mut c_void = (0x8000_0002u32 as i32 as isize) as *mut c_void;
 const KEY_READ: u32 = 0x0002_0019;
 const REG_SZ: u32 = 1;
 const REG_EXPAND_SZ: u32 = 2;
