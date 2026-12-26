@@ -152,7 +152,7 @@ pub fn clear_swap<F: FnMut(&str)>(mut progress: F) -> Result<(), String> {
     {
         let is_root = unsafe { libc::geteuid() == 0 };
         if !is_root {
-            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            let exe = crate::resolve_current_exe();
             let output = Command::new("sudo")
                 .arg("-n")
                 .arg("--")

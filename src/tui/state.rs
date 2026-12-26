@@ -1146,7 +1146,7 @@ impl TuiApp {
         let host = "127.0.0.1".to_string();
         let port = self.settings.web_port;
         let url = format!("http://{host}:{port}");
-        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("vital"));
+        let exe = crate::resolve_current_exe();
         let _ = std::process::Command::new(exe)
             .args(["--web", "--host", &host, "--port", &port.to_string()])
             .stdout(std::process::Stdio::null())
