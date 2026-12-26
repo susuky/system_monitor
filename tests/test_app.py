@@ -761,6 +761,29 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                 finally:
                     child.terminate()
 
+    async def test_command_unicode_grapheme_and_hard_newline_copy(self):
+        command = "A👩‍💻e\u0301台灣" + "資料abc" * 30 + "\n第二行🙂Done"
+        app = DemoApp(language="en")
+        async with app.run_test(size=(100, 30)) as pilot:
+            snapshot = demo_snapshot()
+            snapshot["processes"][0]["command"] = command
+            app.accept_snapshot(snapshot)
+            await pilot.press("3")
+            table = app.query_one("#process-table", DataTable)
+            await pilot.click(table, offset=(2, table.header_height))
+            await pilot.pause()
+            screen = app.screen
+            self.assertIsInstance(screen, CommandScreen)
+            command_text = screen.query_one("#command-text")
+            last_line = command_text.size.height - 1
+            self.assertGreater(last_line, 1)
+            end_x = cell_len(command_text.render_line(last_line).text.rstrip())
+            await pilot.mouse_down(command_text, offset=(0, 0))
+            await pilot.mouse_up(command_text, offset=(end_x, last_line))
+            self.assertEqual(screen.get_selected_text(), command)
+            await pilot.press("ctrl+c")
+            self.assertEqual(app.clipboard, command)
+
     async def test_command_mouse_selection_copies_original_text_and_escape_returns(self):
         commands = {
             "Linux": "/usr/bin/python3 /home/demo/實驗/train.py " + "--dataset '台灣資料集 [literal]' " * 5 + "COPY_END",
@@ -1042,7 +1065,7 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
             command = '/usr/bin/python3 "train [literal].py" --name 台灣\t資料\x00\n--last ORIGINAL_END'
             snapshot["processes"][0]["command"] = command
             snapshot["gpus"][0]["processes"][0]["command"] = command
-            expected = '/usr/bin/python3 "train [literal].py" --name 台灣 資料 --last ORIGINAL_END'
+            expected = '/usr/bin/python3 "train [literal].py" --name 台灣 資料\n--last ORIGINAL_END'
             app.accept_snapshot(snapshot)
             for key, identifier in (("1", "overview-search"), ("3", "search")):
                 await pilot.press(key, "/")

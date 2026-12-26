@@ -5,6 +5,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Cell, Clear, Paragraph, Row, Table, Wrap};
 use ratatui::Frame;
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::formatting::{number, size};
 use crate::tui::render::{
@@ -185,14 +186,14 @@ fn wrap_command_lines(text: &str, width: usize) -> Vec<String> {
         }
         let mut cur = String::new();
         let mut cur_w = 0usize;
-        for ch in raw_line.chars() {
-            let cw = if ch.is_ascii() { 1 } else { 2 };
+        for grapheme in raw_line.graphemes(true) {
+            let cw = unicode_width::UnicodeWidthStr::width(grapheme);
             if cur_w + cw > w && !cur.is_empty() {
                 out.push(cur);
                 cur = String::new();
                 cur_w = 0;
             }
-            cur.push(ch);
+            cur.push_str(grapheme);
             cur_w += cw;
         }
         if !cur.is_empty() {
@@ -227,13 +228,13 @@ fn wrap_labeled_rows(
     label_style: Style,
     value_style: Style,
 ) -> Vec<(String, Vec<Style>)> {
-    let label_chars = label.chars().count();
+    let label_chars = label.graphemes(true).count();
     let wrapped = wrap_command_lines(&format!("{label}{value}"), width);
     let mut seen = 0usize;
     wrapped
         .into_iter()
         .map(|wline| {
-            let len = wline.chars().count();
+            let len = wline.graphemes(true).count();
             let start = seen;
             seen += len;
             let styles = (0..len)
@@ -250,8 +251,8 @@ fn render_selectable_line(
     li: usize,
     norm_sel: Option<((usize, usize), (usize, usize))>,
 ) -> Line<'static> {
-    let chars: Vec<char> = text.chars().collect();
-    let len = chars.len();
+    let graphemes: Vec<&str> = text.graphemes(true).collect();
+    let len = graphemes.len();
     if len == 0 {
         return Line::from("");
     }
@@ -268,19 +269,19 @@ fn render_selectable_line(
     let mut spans: Vec<Span<'static>> = Vec::new();
     let mut cur_text = String::new();
     let mut cur_style: Option<Style> = None;
-    for (ci, ch) in chars.into_iter().enumerate() {
+    for (ci, grapheme) in graphemes.into_iter().enumerate() {
         let st = if sel_range.map(|(a, b)| ci >= a && ci < b).unwrap_or(false) {
             sel_style
         } else {
             base_styles.get(ci).copied().unwrap_or_else(|| Style::default().fg(TEXT))
         };
         if cur_style == Some(st) {
-            cur_text.push(ch);
+            cur_text.push_str(grapheme);
         } else {
             if let Some(prev) = cur_style {
                 spans.push(Span::styled(std::mem::take(&mut cur_text), prev));
             }
-            cur_text.push(ch);
+            cur_text.push_str(grapheme);
             cur_style = Some(st);
         }
     }
@@ -349,11 +350,17 @@ pub fn draw_modal(f: &mut Frame, app: &mut TuiApp, area: Rect) {
                 let w = wrap_w.max(12);
                 let norm_sel = normalize_cmd_selection(cmd.sel_anchor, cmd.sel_end);
                 let mut rows: Vec<(String, Vec<Style>, bool)> = Vec::new();
-                let cmd_wrapped = wrap_command_lines(&cmd.command, w);
-                let cmd_len = cmd_wrapped.len();
-                for (idx, wline) in cmd_wrapped.into_iter().enumerate() {
-                    let styles = vec![Style::default().fg(TEXT); wline.chars().count()];
-                    rows.push((wline, styles, idx + 1 == cmd_len));
+                let command_lines: Vec<&str> = cmd.command.split('\n').collect();
+                for (raw_idx, raw) in command_lines.iter().enumerate() {
+                    let segments = wrap_command_lines(raw, w);
+                    let count = segments.len();
+                    for (segment_idx, wline) in segments.into_iter().enumerate() {
+                        let styles = vec![Style::default().fg(TEXT); wline.graphemes(true).count()];
+                        let hard_break = segment_idx + 1 == count
+                            && (raw_idx + 1 < command_lines.len()
+                                || cmd.cwd.is_some() || cmd.script.is_some());
+                        rows.push((wline, styles, hard_break));
+                    }
                 }
                 if let Some(ref cwd) = cmd.cwd {
                     rows.push((String::new(), Vec::new(), true));

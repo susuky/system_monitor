@@ -1531,6 +1531,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tower",
+ "unicode-segmentation",
  "unicode-width 0.2.0",
  "ureq",
 ]

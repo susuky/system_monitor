@@ -61,6 +61,12 @@ def clean(value):
     return " ".join("".join(c for c in str(value) if c.isprintable() or c.isspace()).split())
 
 
+def clean_command(value):
+    """Preserve exact line breaks and Unicode joiners in selectable commands."""
+    text = str(value).replace("\r\n", "\n").replace("\r", "\n").replace("\t", " ")
+    return "".join(c for c in text if c.isprintable() or c in "\n\u200c\u200d")
+
+
 def meter(percent, width=12, color=CYAN):
     if percent is None:
         return Text("—", style=MUTED)
@@ -1493,7 +1499,7 @@ class SystemMonitorApp(App):
 
     def show_command(self, process, device=None, *, allow_kill=False):
         title = f"PID {process['pid']}"
-        command = clean(process.get("command") or process["name"]) or "—"
+        command = clean_command(process.get("command") or process["name"]) or "—"
         if device is not None:
             title = f"GPU {device}  ·  {title}"
             if command.casefold().startswith("vllm::"):
@@ -1501,7 +1507,7 @@ class SystemMonitorApp(App):
                 if launch is not None:
                     pid, args = launch
                     label = self.t("上層程序", "Ancestor process")
-                    command += f"\n\n{label} PID {pid}\n{clean(args)}"
+                    command += f"\n\n{label} PID {pid}\n{clean_command(args)}"
         created = process.get("create_time")
         if created is None and self.snapshot:
             owner = next((p for p in self.snapshot["processes"] if p["pid"] == process["pid"]), None)

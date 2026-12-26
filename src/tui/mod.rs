@@ -18,6 +18,7 @@ use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
+use unicode_segmentation::UnicodeSegmentation;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Rect;
 use ratatui::Terminal;
@@ -1629,15 +1630,14 @@ fn map_cmd_mouse(
         return None;
     }
     let rel_y = row.saturating_sub(cm.text_area.y) as usize;
-    // The header line ("Full command") is line 0 of the Paragraph; wrapped command starts at line 1.
-    // With scroll=S, row at text_area.y corresponds to wrapped line index S.
+    // The header is rendered separately; the text area starts at wrapped row zero.
     let line_idx = (cm.scroll as usize + rel_y).min(cm.wrapped_lines.len().saturating_sub(1));
     let rel_x = col.saturating_sub(cm.text_area.x) as usize;
     let line = &cm.wrapped_lines[line_idx];
     let mut acc_w = 0usize;
     let mut char_col = 0usize;
-    for ch in line.chars() {
-        let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+    for grapheme in line.graphemes(true) {
+        let cw = unicode_width::UnicodeWidthStr::width(grapheme);
         if acc_w + cw > rel_x {
             break;
         }
@@ -1655,12 +1655,12 @@ fn extract_selected_command_text(cm: &crate::tui::state::CommandModalState) -> O
     let end_l = el.min(cm.wrapped_lines.len().saturating_sub(1));
     let mut out = String::new();
     for li in sl..=end_l {
-        let chars: Vec<char> = cm.wrapped_lines[li].chars().collect();
-        let len = chars.len();
+        let graphemes: Vec<&str> = cm.wrapped_lines[li].graphemes(true).collect();
+        let len = graphemes.len();
         let a = if li == sl { sc.min(len) } else { 0 };
         let b = if li == end_l { ec.min(len) } else { len };
         if b > a {
-            out.extend(&chars[a..b]);
+            out.push_str(&graphemes[a..b].concat());
         }
         if li < end_l && cm.wrapped_breaks.get(li).copied().unwrap_or(false) {
             out.push('\n');
@@ -1713,10 +1713,7 @@ fn is_on_cmd_text(
         return false;
     }
     let line = &cm.wrapped_lines[line_idx];
-    let line_w: usize = line
-        .chars()
-        .map(|c| unicode_width::UnicodeWidthChar::width(c).unwrap_or(0))
-        .sum();
+    let line_w = unicode_width::UnicodeWidthStr::width(line.as_str());
     let rel_x = (col - cm.text_area.x) as usize;
     rel_x < line_w
 }
@@ -2044,6 +2041,50 @@ mod tui_edit_tests {
             }
             other => panic!("expected Modal::Command on GPU click, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_command_unicode_wrapping_and_multiline_copy() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        use serde_json::json;
+
+        let settings = Settings::default();
+        let ctrl = MonitorController::new(Some(settings.clone()), 0).unwrap();
+        let mut app = state::TuiApp::new(ctrl, settings);
+        let command = format!("A👨‍👩‍👧‍👦e\u{301}台灣{}\n第二行🙂Done", "abc中文".repeat(36));
+        app.open_command_modal(
+            &json!({"pid": 123, "name": "unicode", "command": command, "create_time": 1.0}),
+            None,
+            false,
+        );
+        if let Modal::Command(ref mut cm) = app.modal {
+            cm.command = command.clone();
+            cm.cwd = None;
+            cm.script = None;
+        }
+        let backend = TestBackend::new(80, 26);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| modals::draw_modal(f, &mut app, f.area())).unwrap();
+        let Modal::Command(ref mut cm) = app.modal else { panic!("expected command modal"); };
+        assert!(cm.wrapped_lines.len() > 3, "must soft-wrap before hard newline");
+        assert_eq!(cm.wrapped_lines[0].graphemes(true).nth(1), Some("👨‍👩‍👧‍👦"));
+        let row = cm.text_area.y;
+        assert_eq!(map_cmd_mouse(cm, cm.text_area.x + 1, row), Some((0, 1)));
+        assert_eq!(map_cmd_mouse(cm, cm.text_area.x + 3, row), Some((0, 2)));
+
+        let end_line = cm.wrapped_lines.len() - 1;
+        let end_col = cm.wrapped_lines[end_line].graphemes(true).count();
+        cm.sel_anchor = Some((0, 0));
+        cm.sel_end = Some((end_line, end_col));
+        assert_eq!(extract_selected_command_text(cm).as_deref(), Some(command.as_str()));
+        cm.sel_anchor = Some((end_line, end_col));
+        cm.sel_end = Some((0, 0));
+        assert_eq!(extract_selected_command_text(cm).as_deref(), Some(command.as_str()));
+
+        cm.sel_anchor = Some((0, 1));
+        cm.sel_end = Some((0, 3));
+        assert_eq!(extract_selected_command_text(cm).as_deref(), Some("👨‍👩‍👧‍👦e\u{301}"));
     }
 
     #[test]
