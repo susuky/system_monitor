@@ -61,9 +61,9 @@ fn parse_gpu_instance(name: &str) -> Option<(u32, (u32, u32, u32))> {
         return None;
     }
     let node: u32 = parts.next()?.parse().ok()?;
-    let strip_hex = |s: &str| {
+    fn strip_hex(s: &str) -> &str {
         s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s)
-    };
+    }
     let high = u32::from_str_radix(strip_hex(high_s), 16).ok()?;
     let low = u32::from_str_radix(strip_hex(low_s), 16).ok()?;
     Some((pid, (high, low, node)))
