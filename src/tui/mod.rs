@@ -35,8 +35,12 @@ impl Drop for TerminalGuard {
         let _ = io::Write::flush(&mut io::stdout());
         // Drain any in-flight mouse/key escape sequences while still in raw mode
         // so trailing SGR sequences (e.g. `2;col;rowm`) never leak into the shell.
+        if tty_hangup() {
+            let _ = disable_raw_mode();
+            return;
+        }
         let deadline = Instant::now() + Duration::from_millis(50);
-        while Instant::now() < deadline {
+        while Instant::now() < deadline && !tty_hangup() {
             let rem = deadline.saturating_duration_since(Instant::now());
             if event::poll(rem.min(Duration::from_millis(10))).unwrap_or(false) {
                 let _ = event::read();
@@ -61,7 +65,12 @@ extern "C" fn handle_sighup(_sig: libc::c_int) {
 fn install_sighup_handler() {
     SIGHUP_RECEIVED.store(false, std::sync::atomic::Ordering::SeqCst);
     unsafe {
-        libc::signal(libc::SIGHUP, handle_sighup as *const () as libc::sighandler_t);
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = handle_sighup as *const () as libc::sighandler_t;
+        // Explicitly omit SA_RESTART so blocking poll() wakes immediately on SIGHUP.
+        sa.sa_flags = 0;
+        libc::sigemptyset(&mut sa.sa_mask);
+        libc::sigaction(libc::SIGHUP, &sa, std::ptr::null_mut());
     }
 }
 
@@ -74,18 +83,60 @@ fn tty_hangup() -> bool {
         if libc::isatty(0) == 0 || libc::isatty(1) == 0 {
             return true;
         }
-        let mut pfd = libc::pollfd {
-            fd: 0,
-            events: 0,
-            revents: 0,
-        };
-        if libc::poll(&mut pfd, 1, 0) >= 0 {
-            if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+        let mut pfds = [
+            libc::pollfd { fd: 0, events: 0, revents: 0 },
+            libc::pollfd { fd: 1, events: 0, revents: 0 },
+        ];
+        if libc::poll(pfds.as_mut_ptr(), 2, 0) >= 0 {
+            let err_mask = libc::POLLHUP | libc::POLLERR | libc::POLLNVAL;
+            if (pfds[0].revents & err_mask) != 0 || (pfds[1].revents & err_mask) != 0 {
                 return true;
             }
         }
     }
     false
+}
+
+/// Wait for terminal input without entering crossterm's blocking mio/epoll loop on Unix,
+/// which can busy-spin at 100% CPU when the controlling PTY master closes (EPOLLHUP).
+#[cfg(unix)]
+fn poll_terminal_event(timeout: Duration) -> io::Result<bool> {
+    if tty_hangup() {
+        return Err(io::Error::new(io::ErrorKind::BrokenPipe, "tty hangup"));
+    }
+    if event::poll(Duration::ZERO)? {
+        return Ok(true);
+    }
+    let timeout_ms = timeout.as_millis().min(i32::MAX as u128) as libc::c_int;
+    let mut pfd = libc::pollfd {
+        fd: 0,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+    if rc < 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            if tty_hangup() {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "tty hangup"));
+            }
+            return Ok(false);
+        }
+        return Err(err);
+    }
+    if rc == 0 {
+        if tty_hangup() {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "tty hangup"));
+        }
+        return Ok(false);
+    }
+    if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+        return Err(io::Error::new(io::ErrorKind::BrokenPipe, "tty hangup"));
+    }
+    if (pfd.revents & libc::POLLIN) != 0 {
+        return event::poll(Duration::ZERO);
+    }
+    Ok(false)
 }
 
 #[cfg(not(unix))]
@@ -94,6 +145,11 @@ fn install_sighup_handler() {}
 #[cfg(not(unix))]
 fn tty_hangup() -> bool {
     false
+}
+
+#[cfg(not(unix))]
+fn poll_terminal_event(timeout: Duration) -> io::Result<bool> {
+    event::poll(timeout)
 }
 
 fn hit(rect: Rect, col: u16, row: u16) -> bool {
@@ -448,8 +504,12 @@ pub fn run_tui(settings: Settings, demo_gpus: usize) -> Result<(), String> {
             (app.settings.interval * 1000.0).clamp(250.0, 1000.0) as u64
         };
         let timeout = Duration::from_millis(tick_ms).saturating_sub(last_tick.elapsed());
-        match event::poll(timeout) {
+        match poll_terminal_event(timeout) {
             Ok(true) => loop {
+                if tty_hangup() {
+                    app.should_quit = true;
+                    break;
+                }
                 match event::read() {
                     Ok(Event::Key(key)) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
                         handle_key(&mut app, key);
