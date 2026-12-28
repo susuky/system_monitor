@@ -63,8 +63,18 @@ impl SortBy {
 }
 
 /// Interactive click regions captured during the last render frame.
+#[derive(Clone, Debug)]
+pub struct SparklineRow {
+    pub x: u16,
+    pub y: u16,
+    pub clear_width: u16,
+    pub color: ratatui::style::Color,
+    pub cells: String,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct HitRegions {
+    pub sparkline_rows: Vec<SparklineRow>,
     pub tabs: Vec<(Rect, Page)>,
     pub alert_btn: Option<Rect>,
     pub tools_btn: Option<Rect>,

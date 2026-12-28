@@ -24,7 +24,7 @@ fn format_with_cursor(text: &str, cursor: usize) -> String {
 
 fn format_size(v: f64) -> String { size(Some(v)) }
 use crate::tui::modals::draw_modal;
-use crate::tui::state::{HitRegions, Modal, Page, SortBy, TuiApp};
+use crate::tui::state::{HitRegions, Modal, Page, SortBy, SparklineRow, TuiApp};
 
 // Exact Python sysmon/app.py color palette
 pub const BG: Color = Color::Rgb(0x10, 0x15, 0x1c);
@@ -177,6 +177,8 @@ fn render_digits_metric(
     history: &[f64],
     width: usize,
     color: Color,
+    origin: Option<(u16, u16, u16, u16)>,
+    spark_out: &mut Vec<SparklineRow>,
 ) -> [Line<'static>; 3] {
     let value_text = fmt_num(value, "%", 1);
     let mut big_lines = [String::new(), String::new(), String::new()];
@@ -229,10 +231,25 @@ fn render_digits_metric(
             };
             cells.push(ch);
         }
+        if let Some((ox, oy, max_x, max_y)) = origin {
+            let sy = oy + row as u16;
+            let sx = ox + (val_w + 4) as u16;
+            if sy < max_y && sx < max_x {
+                let avail = max_x.saturating_sub(sx);
+                let clear_w = (plot_w as u16 + 1).min(avail);
+                spark_out.push(SparklineRow {
+                    x: sx,
+                    y: sy,
+                    clear_width: clear_w,
+                    color,
+                    cells: cells.clone(),
+                });
+            }
+        }
         out.push(Line::from(vec![
             Span::styled(left_str, Style::default().fg(color).add_modifier(Modifier::BOLD)),
             Span::styled(axis[row], Style::default().fg(MUTED)),
-            Span::styled(cells, Style::default().fg(color)),
+            Span::styled(cells, Style::default().fg(color).bg(BG)),
         ]));
     }
     [out.remove(0), out.remove(0), out.remove(0)]
@@ -596,6 +613,8 @@ fn draw_summary_cards(f: &mut Frame, app: &mut TuiApp, area: Rect) {
             &hist,
             inner.width.saturating_sub(2) as usize,
             CYAN,
+            Some((inner.x + 1, inner.y, inner.x + inner.width, inner.y + inner.height)),
+            &mut app.hits.sparkline_rows,
         );
         let l3 = Line::from(vec![
             Span::styled(t(zh, "溫度 ", "Temp "), Style::default().fg(MUTED)),
@@ -752,6 +771,8 @@ fn draw_summary_cards(f: &mut Frame, app: &mut TuiApp, area: Rect) {
                 &hist,
                 pad_inner.width as usize,
                 AMBER,
+                Some((pad_inner.x, pad_inner.y, inner.x + inner.width, pad_inner.y + pad_inner.height)),
+                &mut app.hits.sparkline_rows,
             );
             let vram = if g["unified_memory"].as_bool().unwrap_or(false) {
                 t(zh, "共用系統 RAM", "Shared system RAM").to_string()
@@ -1083,7 +1104,15 @@ fn draw_overview_gpu(f: &mut Frame, app: &mut TuiApp, area: Rect, zh: bool) {
             .get(&key)
             .map(|q| q.iter().copied().collect())
             .unwrap_or_default();
-        let [l0, l1, l2] = render_digits_metric(g["utilization"].as_f64(), &hist, w, AMBER);
+        let sy = pad.y + lines.len() as u16;
+        let [l0, l1, l2] = render_digits_metric(
+            g["utilization"].as_f64(),
+            &hist,
+            w,
+            AMBER,
+            Some((pad.x, sy, inner.x + inner.width, pad.y + pad.height)),
+            &mut app.hits.sparkline_rows,
+        );
         lines.push(l0);
         lines.push(l1);
         lines.push(l2);
@@ -1962,7 +1991,15 @@ fn draw_gpu_page(f: &mut Frame, app: &mut TuiApp, area: Rect) {
                     .get(&key)
                     .map(|q| q.iter().copied().collect())
                     .unwrap_or_default();
-                let [l0, l1, l2] = render_digits_metric(g["utilization"].as_f64(), &hist, w, AMBER);
+                let sy = pad_top.y + lines.len() as u16;
+                let [l0, l1, l2] = render_digits_metric(
+                    g["utilization"].as_f64(),
+                    &hist,
+                    w,
+                    AMBER,
+                    Some((pad_top.x, sy, inner.x + inner.width, pad_top.y + pad_top.height)),
+                    &mut app.hits.sparkline_rows,
+                );
                 lines.push(l0);
                 lines.push(l1);
                 lines.push(l2);

@@ -346,6 +346,48 @@ mod win_console {
     }
 }
 
+fn to_ct_color(c: ratatui::style::Color) -> crossterm::style::Color {
+    match c {
+        ratatui::style::Color::Rgb(r, g, b) => crossterm::style::Color::Rgb { r, g, b },
+        ratatui::style::Color::Indexed(i) => crossterm::style::Color::AnsiValue(i),
+        _ => crossterm::style::Color::Reset,
+    }
+}
+
+/// Wipe and contiguously repaint sparkline plot rows inside a synchronized frame.
+/// Prevents 1px vertical ghosting in terminals (e.g. Windows Terminal / DirectWrite /
+/// CJK fallback fonts) when partial Unicode block glyphs (`▁..█`) scroll left under
+/// Ratatui's sparse cell-diff renderer.
+fn repaint_sparklines<W: io::Write>(
+    w: &mut W,
+    rows: &[crate::tui::state::SparklineRow],
+) -> io::Result<()> {
+    use crossterm::cursor::MoveTo;
+    use crossterm::queue;
+    use crossterm::style::{Print, ResetColor, SetBackgroundColor, SetForegroundColor};
+
+    let bg = to_ct_color(render::BG);
+    for row in rows {
+        if row.clear_width == 0 {
+            continue;
+        }
+        let fg = to_ct_color(row.color);
+        let blanks = " ".repeat(row.clear_width as usize);
+        queue!(
+            w,
+            MoveTo(row.x, row.y),
+            SetBackgroundColor(bg),
+            Print(&blanks),
+            MoveTo(row.x, row.y),
+            SetForegroundColor(fg),
+            SetBackgroundColor(bg),
+            Print(&row.cells),
+        )?;
+    }
+    queue!(w, ResetColor)?;
+    w.flush()
+}
+
 pub fn run_tui(settings: Settings, demo_gpus: usize) -> Result<(), String> {
     #[cfg(windows)]
     let mut win_console = win_console::WindowsConsoleState::init(&settings);
@@ -378,9 +420,22 @@ pub fn run_tui(settings: Settings, demo_gpus: usize) -> Result<(), String> {
         }
         if needs_redraw {
             app.expire_banner();
-            terminal
-                .draw(|f| draw_ui(f, &mut app))
-                .map_err(|e| format!("Draw error: {e}"))?;
+            let _ = execute!(
+                terminal.backend_mut(),
+                crossterm::terminal::BeginSynchronizedUpdate
+            );
+            let draw_res = terminal.draw(|f| draw_ui(f, &mut app)).map(|_| ());
+            if draw_res.is_ok()
+                && matches!(app.modal, Modal::None)
+                && !app.hits.sparkline_rows.is_empty()
+            {
+                let _ = repaint_sparklines(terminal.backend_mut(), &app.hits.sparkline_rows);
+            }
+            let _ = execute!(
+                terminal.backend_mut(),
+                crossterm::terminal::EndSynchronizedUpdate
+            );
+            draw_res.map_err(|e| format!("Draw error: {e}"))?;
             needs_redraw = false;
         }
 
@@ -2137,4 +2192,42 @@ mod tui_edit_tests {
             Some(r"D:\projects\tobi-benchpress\")
         );
     }
+    #[test]
+    fn test_sparkline_rows_recorded_and_repainted() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        use serde_json::json;
+
+        let settings = Settings::default();
+        let ctrl = MonitorController::new(Some(settings.clone()), 0).unwrap();
+        let mut app = state::TuiApp::new(ctrl, settings);
+        app.cpu_hist.push_back(45.0);
+        app.gpu_hists.entry("gpu-0".into()).or_default().extend([80.0, 0.0, 80.0]);
+        app.snapshot = Some(json!({
+            "hostname": "test", "timestamp": 1797876000.0, "uptime": 100.0,
+            "hardware": {"os": "Linux", "cpu_model": "CPU", "physical_cores": 4, "logical_cores": 8},
+            "cpu": {"percent": 45.0, "physical": 4, "logical": 8, "frequency_mhz": 3000.0, "per_core": [45.0], "core_ids": [0], "times": {"user": 10.0, "system": 5.0, "iowait": 0.0}},
+            "memory": {"used": 1_000_000_000u64, "total": 8_000_000_000u64, "percent": 12.5, "swap": {"used": 0u64, "total": 0u64, "percent": 0.0}},
+            "network": {"recv_bps": 0.0, "send_bps": 0.0, "processes": [], "interfaces": []},
+            "gpu": {"status": "OK", "devices": [{
+                "index": 0, "uuid": "gpu-0", "name": "RTX 5090", "utilization": 80.0,
+                "memory_used": 2_000_000_000u64, "memory_total": 32_000_000_000u64, "memory_percent": 6.2,
+                "processes": []
+            }]},
+            "disks": [],
+            "processes": []
+        }));
+
+        let backend = TestBackend::new(160, 44);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| render::draw_ui(f, &mut app)).unwrap();
+
+        assert_eq!(app.hits.sparkline_rows.len(), 9);
+        let mut out = Vec::new();
+        repaint_sparklines(&mut out, &app.hits.sparkline_rows).unwrap();
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains('█'));
+        assert!(text.contains('▁'));
+    }
+
 }
