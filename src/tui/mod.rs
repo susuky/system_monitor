@@ -1886,6 +1886,10 @@ fn write_windows_clipboard(text: &str) -> bool {
 }
 
 fn write_clipboard(text: &str) {
+    if cfg!(test) {
+        let _ = text;
+        return;
+    }
     use std::io::Write;
     use std::process::{Command, Stdio};
 
@@ -1979,7 +1983,7 @@ fn copy_command_modal(app: &mut TuiApp) {
     if let Modal::Command(ref mut cm) = app.modal {
         cm.status = msg.clone();
     }
-    app.banner_msg = msg;
+    app.set_banner(msg);
 }
 
 
@@ -2344,6 +2348,44 @@ mod tui_edit_tests {
         // 3. Once search is cleared & inactive, right-click still quits
         handle_mouse(&mut app, rclick);
         assert!(app.should_quit);
+    }
+
+    #[test]
+    fn test_copy_command_modal_banner_auto_expires() {
+        let mut settings = Settings::default();
+        settings.language = "en".to_string();
+        let ctrl = MonitorController::new(Some(settings.clone()), 0).unwrap();
+        let mut app = state::TuiApp::new(ctrl, settings);
+
+        app.modal = Modal::Command(state::CommandModalState {
+            title: "PID 123".to_string(),
+            command: "python3 train.py --epochs 10".to_string(),
+            cwd: None,
+            script: None,
+            kill_pid: None,
+            kill_create_time: None,
+            kill_name: None,
+            scroll: 0,
+            max_scroll: 0,
+            status: String::new(),
+            sel_anchor: Some((0, 0)),
+            sel_end: Some((0, 10)),
+            selecting: false,
+            wrapped_lines: vec!["python3 train.py --epochs 10".to_string()],
+            wrapped_breaks: vec![true],
+            text_area: ratatui::layout::Rect::default(),
+        });
+
+        copy_command_modal(&mut app);
+        assert!(app.banner_msg.starts_with("Copied selection"));
+        assert!(app.banner_msg_at.is_some(), "copy_command_modal must record banner_msg_at");
+        assert!(!app.expire_banner(), "fresh banner should not expire immediately");
+
+        // Simulate >3s elapsed
+        app.banner_msg_at = Some(std::time::Instant::now() - std::time::Duration::from_secs(4));
+        assert!(app.expire_banner(), "copied banner should expire after 3 seconds");
+        assert!(app.banner_msg.is_empty());
+        assert!(app.banner_msg_at.is_none());
     }
 
 }
