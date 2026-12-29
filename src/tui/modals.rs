@@ -1857,8 +1857,8 @@ pub fn draw_modal(f: &mut Frame, app: &mut TuiApp, area: Rect) {
                     t(zh, "q / Ctrl+C / 右鍵", "q / Ctrl+C / R-click"),
                     t(
                         zh,
-                        "離開 Vital（彈窗內右鍵返回）",
-                        "Quit Vital (Right-click dismisses modals)",
+                        "離開 Vital（彈窗內返回／搜尋時清空並退出）",
+                        "Quit Vital (Right-click closes modal / clears search)",
                     ),
                 ),
             ];

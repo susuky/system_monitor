@@ -597,6 +597,11 @@ fn handle_mouse(app: &mut TuiApp, mouse: MouseEvent) {
                 close_modal(app);
             } else if !matches!(app.modal, Modal::None) {
                 close_modal(app);
+            } else if app.search_mode || !app.search_query.is_empty() {
+                app.search_query.clear();
+                app.search_cursor = 0;
+                app.search_mode = false;
+                app.proc_selected = 0;
             } else if !app.swap_clear_running {
                 app.should_quit = true;
             }
@@ -2288,6 +2293,57 @@ mod tui_edit_tests {
         let text = String::from_utf8_lossy(&out);
         assert!(text.contains('█'));
         assert!(text.contains('▁'));
+    }
+
+    #[test]
+    fn test_right_click_clears_search_and_filter_across_pages() {
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+        let settings = Settings::default();
+        let ctrl = MonitorController::new(Some(settings.clone()), 0).unwrap();
+        let mut app = state::TuiApp::new(ctrl, settings);
+        let rclick = MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Right),
+            column: 10,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        };
+
+        // 1. Active search_mode with empty query exits search without quitting
+        app.page = Page::Overview;
+        app.search_mode = true;
+        handle_mouse(&mut app, rclick);
+        assert!(!app.search_mode);
+        assert!(!app.should_quit);
+
+        // 2. Active filter across every page (Overview, Cpu, Processes, Gpu, Storage, Hardware)
+        for page in Page::ALL {
+            app.page = page;
+            app.search_mode = true;
+            app.search_query = "0328".to_string();
+            app.search_cursor = 4;
+            app.proc_selected = 3;
+            app.should_quit = false;
+
+            handle_mouse(&mut app, rclick);
+            assert!(!app.search_mode, "page {:?} should exit search_mode", page);
+            assert!(app.search_query.is_empty(), "page {:?} should clear search_query", page);
+            assert_eq!(app.search_cursor, 0);
+            assert_eq!(app.proc_selected, 0);
+            assert!(!app.should_quit, "page {:?} should not quit when clearing search", page);
+
+            // Also test when search_mode is false (Enter already pressed) but filter is non-empty
+            app.search_mode = false;
+            app.search_query = "0328".to_string();
+            app.search_cursor = 4;
+            handle_mouse(&mut app, rclick);
+            assert!(app.search_query.is_empty(), "page {:?} should clear non-empty filter", page);
+            assert!(!app.should_quit, "page {:?} should not quit when clearing filter", page);
+        }
+
+        // 3. Once search is cleared & inactive, right-click still quits
+        handle_mouse(&mut app, rclick);
+        assert!(app.should_quit);
     }
 
 }
