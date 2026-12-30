@@ -1862,7 +1862,10 @@ fn write_windows_clipboard(text: &str) -> bool {
         if OpenClipboard(std::ptr::null_mut()) == 0 {
             return false;
         }
-        let _ = EmptyClipboard();
+        if EmptyClipboard() == 0 {
+            CloseClipboard();
+            return false;
+        }
         let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
         if hmem.is_null() {
             let _ = CloseClipboard();
@@ -1885,85 +1888,106 @@ fn write_windows_clipboard(text: &str) -> bool {
     }
 }
 
-fn write_clipboard(text: &str) {
-    if cfg!(test) {
-        let _ = text;
-        return;
-    }
-    use std::io::Write;
-    use std::process::{Command, Stdio};
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum CopyResult {
+    Copied,
+    Requested,
+    Failed,
+}
 
-    // 1. Always emit OSC 52 so copy works over SSH / Windows Terminal / iTerm2 / Kitty / WezTerm / tmux
+#[derive(Default)]
+struct ClipboardEnv {
+    ssh: bool,
+    windows: bool,
+    wsl: bool,
+    wayland: bool,
+    x11: bool,
+    mac: bool,
+    tmux: bool,
+    osc: bool,
+}
+
+fn run_tool(cmd: &mut std::process::Command, input: &[u8]) -> bool {
+    use std::process::Stdio;
+    use std::io::Write;
+    let Ok(mut child) = cmd.stdin(Stdio::piped()).stdout(Stdio::null())
+        .stderr(Stdio::null()).spawn() else { return false };
+    // Close stdin before waiting, including on broken pipes.
+    let written = child.stdin.take().is_some_and(|mut pipe| pipe.write_all(input).is_ok());
+    let exited = child.wait().is_ok_and(|s| s.success());
+    written && exited
+}
+
+fn copy_using(
+    text: &str, env: ClipboardEnv, mut native: impl FnMut(&str) -> bool,
+    mut tool: impl FnMut(&str, &[&str], &[u8]) -> bool, out: &mut impl std::io::Write,
+) -> CopyResult {
+    if !env.ssh {
+        if env.windows && native(text) {
+            return CopyResult::Copied;
+        }
+        if env.windows || env.wsl {
+            // clip.exe guesses the encoding and corrupts some Unicode-only selections.
+            // The command is constant. Clipboard content travels only through stdin.
+            const SET_TEXT: &str = "$ErrorActionPreference='Stop'; [Console]::InputEncoding=[Text.UTF8Encoding]::new($false); $s=[Console]::In.ReadToEnd(); Set-Clipboard -Value $s; if ((Get-Clipboard -Raw) -cne $s) { exit 1 }";
+            if tool("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", SET_TEXT], text.as_bytes())
+                || (text.is_ascii() && tool("clip.exe", &[], text.as_bytes()))
+            {
+                return CopyResult::Copied;
+            }
+        }
+        let bytes = text.as_bytes();
+        if (env.wayland && tool("wl-copy", &[], bytes))
+            || (env.x11 && (tool("xclip", &["-selection", "clipboard"], bytes)
+                || tool("xsel", &["--clipboard", "--input"], bytes)))
+            || (env.mac && tool("pbcopy", &[], bytes))
+        {
+            return CopyResult::Copied;
+        }
+    }
+    if !env.osc {
+        return CopyResult::Failed;
+    }
     let b64 = base64_encode(text.as_bytes());
-    let osc = if std::env::var_os("TMUX").is_some() {
+    let osc = if env.tmux {
         format!("\x1bPtmux;\x1b\x1b]52;c;{b64}\x07\x1b\\\x1b]52;c;{b64}\x07")
     } else {
         format!("\x1b]52;c;{b64}\x07")
     };
-    let mut out = io::stdout();
-    let _ = out.write_all(osc.as_bytes());
-    let _ = out.flush();
-
-    // 2. Native OS clipboard
-    #[cfg(windows)]
-    {
-        if !write_windows_clipboard(text) {
-            if let Ok(mut child) = Command::new("clip.exe")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-            {
-                if let Some(mut stdin) = child.stdin.take() {
-                    let _ = stdin.write_all(text.as_bytes());
-                }
-                let _ = child.wait();
-            }
-        }
-    }
-
-    #[cfg(not(windows))]
-    {
-        let over_ssh = std::env::var_os("SSH_CONNECTION").is_some()
-            || std::env::var_os("SSH_CLIENT").is_some()
-            || std::env::var_os("SSH_TTY").is_some();
-        if over_ssh {
-            return;
-        }
-        let mut candidates: Vec<(&str, &[&str])> = Vec::new();
-        if std::env::var_os("WSL_DISTRO_NAME").is_some() {
-            candidates.push(("clip.exe", &[]));
-        }
-        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-            candidates.push(("wl-copy", &[]));
-        }
-        if std::env::var_os("DISPLAY").is_some() {
-            candidates.push(("xclip", &["-selection", "clipboard"]));
-            candidates.push(("xsel", &["--clipboard", "--input"]));
-        }
-        #[cfg(target_os = "macos")]
-        {
-            candidates.push(("pbcopy", &[]));
-        }
-        for (bin, args) in candidates {
-            if let Ok(mut child) = Command::new(bin)
-                .args(args)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-            {
-                if let Some(mut stdin) = child.stdin.take() {
-                    let _ = stdin.write_all(text.as_bytes());
-                }
-                let _ = child.wait();
-                break;
-            }
-        }
+    if out.write_all(osc.as_bytes()).and_then(|_| out.flush()).is_ok() {
+        CopyResult::Requested
+    } else {
+        CopyResult::Failed
     }
 }
 
+fn write_clipboard(text: &str) -> CopyResult {
+    use std::io::IsTerminal;
+    let has = |name| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+    let env = ClipboardEnv {
+        ssh: has("SSH_CONNECTION") || has("SSH_CLIENT") || has("SSH_TTY"),
+        windows: cfg!(windows),
+        wsl: cfg!(target_os = "linux") && (has("WSL_DISTRO_NAME") || has("WSL_INTEROP")),
+        wayland: !cfg!(windows) && has("WAYLAND_DISPLAY"),
+        x11: !cfg!(windows) && has("DISPLAY"),
+        mac: cfg!(target_os = "macos"),
+        tmux: has("TMUX"),
+        osc: io::stdout().is_terminal() && std::env::var("TERM").as_deref() != Ok("dumb"),
+    };
+    #[cfg(windows)]
+    let native = write_windows_clipboard;
+    #[cfg(not(windows))]
+    let native = |_: &str| false;
+    copy_using(text, env, native, |bin, args, input| {
+        run_tool(std::process::Command::new(bin).args(args), input)
+    }, &mut io::stdout())
+}
+
 fn copy_command_modal(app: &mut TuiApp) {
+    copy_command_with(app, write_clipboard);
+}
+
+fn copy_command_with(app: &mut TuiApp, copy: impl FnOnce(&str) -> CopyResult) {
     let zh = app.is_zh();
     let (text, is_sel) = if let Modal::Command(ref cm) = app.modal {
         match extract_selected_command_text(cm) {
@@ -1973,12 +1997,15 @@ fn copy_command_modal(app: &mut TuiApp) {
     } else {
         return;
     };
-    write_clipboard(&text);
-    let msg = match (zh, is_sel) {
-        (true, true) => format!("已複製選取內容 ({} 字元)", text.chars().count()),
-        (true, false) => "已複製完整指令到剪貼簿".to_string(),
-        (false, true) => format!("Copied selection ({} chars)", text.chars().count()),
-        (false, false) => "Copied full command to clipboard".to_string(),
+    let msg = match (copy(&text), zh, is_sel) {
+        (CopyResult::Failed, true, _) => "複製失敗".to_string(),
+        (CopyResult::Failed, false, _) => "Copy failed".to_string(),
+        (CopyResult::Requested, true, _) => "已送出 OSC 52 請求，未確認複製".to_string(),
+        (CopyResult::Requested, false, _) => "OSC 52 sent, copy unconfirmed".to_string(),
+        (CopyResult::Copied, true, true) => format!("已複製選取內容 ({} 字元)", text.chars().count()),
+        (CopyResult::Copied, true, false) => "已複製完整指令到剪貼簿".to_string(),
+        (CopyResult::Copied, false, true) => format!("Copied selection ({} chars)", text.chars().count()),
+        (CopyResult::Copied, false, false) => "Copied full command to clipboard".to_string(),
     };
     if let Modal::Command(ref mut cm) = app.modal {
         cm.status = msg.clone();
@@ -2351,6 +2378,71 @@ mod tui_edit_tests {
     }
 
     #[test]
+    fn clipboard_routes() {
+        use CopyResult::*;
+        let mut out = Vec::new();
+        let win = || ClipboardEnv { windows: true, osc: true, ..Default::default() };
+        assert_eq!(copy_using("中", win(), |_| true, |_,_,_| panic!(), &mut out), Copied);
+        assert_eq!(copy_using("中", win(), |_| false, |bin,_,input| {
+            assert_eq!(bin, "powershell.exe");
+            assert_eq!(input, "中".as_bytes());
+            true
+        }, &mut out), Copied);
+        let mut windows_calls = Vec::new();
+        assert_eq!(copy_using("abc", win(), |_| false, |bin,_,input| {
+            windows_calls.push(bin.to_owned());
+            assert_eq!(input, b"abc");
+            bin == "clip.exe"
+        }, &mut out), Copied);
+        assert_eq!(windows_calls, ["powershell.exe", "clip.exe"]);
+        let mut calls = Vec::new();
+        let env = ClipboardEnv { wsl: true, wayland: true, x11: true, osc: true, ..Default::default() };
+        assert_eq!(copy_using("測🧪", env, |_| panic!(), |bin,_,input| {
+            calls.push(bin.to_owned());
+            assert_eq!(input, "測🧪".as_bytes());
+            bin == "xsel"
+        }, &mut out), Copied);
+        assert_eq!(calls, ["powershell.exe", "wl-copy", "xclip", "xsel"]);
+        assert!(out.is_empty());
+        for tmux in [false, true] {
+            let env = ClipboardEnv { ssh: true, tmux, x11: true, ..win() };
+            out.clear();
+            assert_eq!(copy_using("abc", env, |_| panic!(), |_,_,_| panic!(), &mut out), Requested);
+            let plain = "\x1b]52;c;YWJj\x07";
+            let expected = if tmux { format!("\x1bPtmux;\x1b{plain}\x1b\\{plain}") } else { plain.into() };
+            assert_eq!(out, expected.as_bytes());
+        }
+        out.clear();
+        assert_eq!(copy_using("x", ClipboardEnv::default(), |_| false, |_,_,_| false, &mut out), Failed);
+        assert!(out.is_empty());
+        let mut short = [0; 2];
+        assert_eq!(copy_using("x", win(), |_| false, |_,_,_| false, &mut &mut short[..]), Failed);
+        struct BadFlush;
+        impl std::io::Write for BadFlush {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> { Ok(buf.len()) }
+            fn flush(&mut self) -> io::Result<()> { Err(io::ErrorKind::BrokenPipe.into()) }
+        }
+        assert_eq!(copy_using("x", win(), |_| false, |_,_,_| false, &mut BadFlush), Failed);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clipboard_child_failures_and_fallback() {
+        use std::process::Command;
+        assert!(!run_tool(&mut Command::new("/dev/null/missing"), b"x"));
+        assert!(!run_tool(&mut Command::new("/bin/true"), &vec![0; 4 * 1024 * 1024]));
+        let env = ClipboardEnv { x11: true, ..Default::default() };
+        let mut calls = 0;
+        let result = copy_using("中文🧪", env, |_| false, |bin,_,input| {
+            calls += 1;
+            let code = if bin == "xclip" { "cat >/dev/null; exit 1" } else { "test \"$(cat)\" = '中文🧪'" };
+            run_tool(Command::new("/bin/sh").args(["-c", code]), input)
+        }, &mut io::sink());
+        assert_eq!(calls, 2);
+        assert_eq!(result, CopyResult::Copied);
+    }
+
+    #[test]
     fn test_copy_command_modal_banner_auto_expires() {
         let mut settings = Settings::default();
         settings.language = "en".to_string();
@@ -2376,16 +2468,43 @@ mod tui_edit_tests {
             text_area: ratatui::layout::Rect::default(),
         });
 
-        copy_command_modal(&mut app);
-        assert!(app.banner_msg.starts_with("Copied selection"));
-        assert!(app.banner_msg_at.is_some(), "copy_command_modal must record banner_msg_at");
-        assert!(!app.expire_banner(), "fresh banner should not expire immediately");
-
-        // Simulate >3s elapsed
-        app.banner_msg_at = Some(std::time::Instant::now() - std::time::Duration::from_secs(4));
-        assert!(app.expire_banner(), "copied banner should expire after 3 seconds");
-        assert!(app.banner_msg.is_empty());
-        assert!(app.banner_msg_at.is_none());
+        for (result, prefix) in [
+            (CopyResult::Copied, "Copied selection"),
+            (CopyResult::Requested, "OSC 52 sent"),
+            (CopyResult::Failed, "Copy failed"),
+        ] {
+            copy_command_with(&mut app, |text| {
+                assert_eq!(text, "python3 tr");
+                result
+            });
+            assert!(app.banner_msg.starts_with(prefix));
+            assert!(matches!(&app.modal, Modal::Command(cm) if cm.status == app.banner_msg));
+            let now = std::time::Instant::now();
+            app.banner_msg_at = Some(now - std::time::Duration::from_secs(2));
+            assert!(!app.expire_banner());
+            app.banner_msg_at = Some(now - std::time::Duration::from_secs(3));
+            assert!(app.expire_banner());
+            assert!(app.banner_msg.is_empty() && app.banner_msg_at.is_none());
+            assert!(matches!(&app.modal, Modal::Command(cm) if cm.status.is_empty()));
+        }
+        if let Modal::Command(cm) = &mut app.modal {
+            cm.command = "A中🧪éZ".to_string();
+            cm.wrapped_lines = vec![cm.command.clone()];
+            cm.sel_anchor = Some((0, 1));
+            cm.sel_end = Some((0, 4));
+        }
+        copy_command_with(&mut app, |text| {
+            assert_eq!(text, "中🧪é");
+            CopyResult::Requested
+        });
+        if let Modal::Command(cm) = &mut app.modal {
+            cm.sel_anchor = None;
+            cm.sel_end = None;
+        }
+        copy_command_with(&mut app, |text| {
+            assert_eq!(text, "A中🧪éZ");
+            CopyResult::Copied
+        });
+        assert_eq!(app.banner_msg, "Copied full command to clipboard");
     }
-
 }

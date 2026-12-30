@@ -604,8 +604,12 @@ impl TuiApp {
     pub fn expire_banner(&mut self) -> bool {
         if let Some(at) = self.banner_msg_at {
             if at.elapsed() >= std::time::Duration::from_secs(3) {
-                self.banner_msg.clear();
-                self.banner_msg_at = None;
+                if let Modal::Command(cm) = &mut self.modal {
+                    if cm.status == self.banner_msg {
+                        cm.status.clear();
+                    }
+                }
+                self.clear_banner();
                 return true;
             }
         }
