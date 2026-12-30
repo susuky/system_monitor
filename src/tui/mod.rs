@@ -1978,9 +1978,24 @@ fn write_clipboard(text: &str) -> CopyResult {
     let native = write_windows_clipboard;
     #[cfg(not(windows))]
     let native = |_: &str| false;
+    let wsl = env.wsl;
     copy_using(text, env, native, |bin, args, input| {
-        run_tool(std::process::Command::new(bin).args(args), input)
+        run_tool(&mut clipboard_command(wsl, bin, args), input)
     }, &mut io::stdout())
+}
+
+fn clipboard_command(wsl: bool, bin: &str, args: &[&str]) -> std::process::Command {
+    use std::process::Command;
+    // WSL interop can hang before the Windows process starts, even on stdin writes.
+    let mut cmd = if wsl && matches!(bin, "powershell.exe" | "clip.exe") {
+        let mut timeout = Command::new("/usr/bin/timeout");
+        timeout.args(["-s", "KILL", "2", bin]);
+        timeout
+    } else {
+        Command::new(bin)
+    };
+    cmd.args(args);
+    cmd
 }
 
 fn copy_command_modal(app: &mut TuiApp) {
@@ -2423,6 +2438,17 @@ mod tui_edit_tests {
             fn flush(&mut self) -> io::Result<()> { Err(io::ErrorKind::BrokenPipe.into()) }
         }
         assert_eq!(copy_using("x", win(), |_| false, |_,_,_| false, &mut BadFlush), Failed);
+    }
+
+    #[test]
+    fn only_wsl_interop_has_a_deadline() {
+        for bin in ["powershell.exe", "clip.exe"] {
+            let cmd = clipboard_command(true, bin, &["arg"]);
+            assert_eq!(cmd.get_program(), "/usr/bin/timeout");
+            assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["-s", "KILL", "2", bin, "arg"]);
+            assert_eq!(clipboard_command(false, bin, &[]).get_program(), bin);
+        }
+        assert_eq!(clipboard_command(true, "xclip", &[]).get_program(), "xclip");
     }
 
     #[cfg(unix)]
